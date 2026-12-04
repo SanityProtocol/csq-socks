@@ -141,6 +141,12 @@ func parseToken(text string) (vkToken, error) {
 	if reToken.MatchString(t) {
 		return vkToken{Token: t}, nil
 	}
+	// VK ID's first answer to a fresh sign-in (…blank.html#payload={"type":"silent_token",…}): the same address opened
+	// again in that browser gives the access_token (the csqtt app repeats the sign-in for it the same way)
+	if u, err := url.PathUnescape(t); (err == nil && strings.Contains(u, "silent_token") || strings.Contains(t, "silent_token")) &&
+		!strings.Contains(t, "access_token=") {
+		return vkToken{}, errors.New("VK выдал промежуточный адрес (silent_token), а нужен адрес с access_token. Откройте адрес из шага 1 ещё раз в том же браузере — во второй раз VK отдаст нужный.")
+	}
 	q := map[string]string{}
 	if _, frag, ok := strings.Cut(t, "#"); ok {
 		for _, kv := range strings.Split(frag, "&") {

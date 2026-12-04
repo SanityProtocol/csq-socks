@@ -143,6 +143,10 @@ def token(text):
     t = "".join(text.split())
     if TOKEN.match(t):
         return {"token": t, "user_id": ""}
+    # VK ID's first answer to a fresh sign-in (…blank.html#payload={"type":"silent_token",…}): the same address opened
+    # again in that browser gives the access_token (the csqtt app repeats the sign-in for it the same way)
+    if "silent_token" in unquote(t) and "access_token=" not in t:
+        sys.exit("VK выдал промежуточный адрес (silent_token), а нужен адрес с access_token. Откройте адрес из шага 1 ещё раз в том же браузере — во второй раз VK отдаст нужный.")
     q = {}
     for kv in t.partition("#")[2].split("&"):
         k, _, v = kv.partition("=")

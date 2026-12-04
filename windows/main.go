@@ -60,7 +60,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const version = "1.1.0"
+const version = "1.1.1"
 
 // helpText: the full guide, in Russian (csq-socks help)
 //
@@ -229,6 +229,7 @@ func askVK() error {
   3. Откроется страница с просьбой не копировать адрес для сторонних сайтов. Скопируйте весь адрес из адресной
      строки: он начинается с https://oauth.vk.ru/blank.html#access_token=
      Это ключ к аккаунту — никому его не давайте. csq-socks хранит его только здесь и отправляет только в VK.
+     Если в адресе вместо access_token стоит silent_token — откройте адрес из шага 1 ещё раз в том же браузере.
 
 Вставьте адрес и нажмите Enter (на экране он не появится):
 `)
