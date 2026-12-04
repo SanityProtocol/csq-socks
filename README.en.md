@@ -2,7 +2,7 @@
 
 [Русский](README.md) | **English**
 
-Connect a Linux or Windows machine to a **csqtt** server (2.0, 2.1.9, 2.5 or 2.6) from the command line: a **SOCKS5
+Connect a Linux or Windows machine to a **csqtt** server (2.0.x, 2.1.x, 2.5.x or 2.6.x) from the command line: a **SOCKS5
 proxy** for the programs you choose, or a **tunnel for all traffic**.
 
 Linux x86_64, glibc 2.34+ (Ubuntu 22.04+, Debian 12+), root (sudo); or Windows 10/11 x64.
