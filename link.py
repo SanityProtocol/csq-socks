@@ -9,7 +9,8 @@
 #   link.py token      — read a pasted VK token on stdin, print {token, user_id} for vk.json; an expiring one is refused
 #   link.py boot       — read vk.json on stdin, print the line the client takes on stdin: VK_JS_BOOTSTRAP:<base64 json>
 # Two link forms (swg-panel turn-artifacts.js csqttArtifact, the 2.5 server's encrypt_csqtt_link):
-#   2.0/2.1: csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B) — the same
+#   2.0/2.1: csqtt://PASSWORD@HOST:PORT, or
+#            csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B) — the same
 #            form from a 2.0 and a 2.1 server: parse says "2.1", and csq-socks up finds a 2.0 server by its refusal
 #   2.5/2.6: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1 query
 import base64, hashlib, ipaddress, json, re, sys
@@ -36,14 +37,25 @@ def parse(link):
     if not link.startswith("csqtt://"):
         sys.exit("Это не ссылка csqtt:// — такая ссылка начинается с csqtt://")
     body, line = link[len("csqtt://"):], "2.1"
-    if not body.startswith("connect?"):
-        body, line = unseal(body), "2.5"
-    q = {}
-    for kv in body.split("?", 1)[-1].split("&"):
-        k, _, v = kv.partition("=")
-        q[k] = v
-    c = {"line": line, "host": unquote(q.get("host", "")).strip("[]"), "port": q.get("peer", ""),
-         "password": unquote(q.get("password", ""))}
+    if "@" in body and not body.startswith("connect?"):
+        # csqtt://PASSWORD@HOST:PORT — the short form the 2.0 and 2.1 apps read too (a sealed link has no @)
+        pw, _, hp = body.rpartition("@")
+        hp = hp.rstrip("/")
+        if hp.startswith("["):
+            host, _, rest = hp[1:].partition("]")
+            port = rest[1:] if rest.startswith(":") else ""
+        else:
+            host, _, port = hp.rpartition(":")
+        c = {"line": line, "host": unquote(host), "port": port, "password": unquote(pw)}
+    else:
+        if not body.startswith("connect?"):
+            body, line = unseal(body), "2.5"
+        q = {}
+        for kv in body.split("?", 1)[-1].split("&"):
+            k, _, v = kv.partition("=")
+            q[k] = v
+        c = {"line": line, "host": unquote(q.get("host", "")).strip("[]"), "port": q.get("peer", ""),
+             "password": unquote(q.get("password", ""))}
     if not c["host"] or not c["port"].isdigit():
         sys.exit("В ссылке нет адреса или порта сервера.")
     if not c["password"]:

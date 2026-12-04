@@ -75,6 +75,9 @@ func parseLink(link string) (conn, error) {
 		return conn{}, errors.New("Это не ссылка csqtt:// — такая ссылка начинается с csqtt://")
 	}
 	body, line := strings.TrimPrefix(link, "csqtt://"), "2.1"
+	if strings.Contains(body, "@") && !strings.HasPrefix(body, "connect?") {
+		return parseShortLink(body)
+	}
 	if !strings.HasPrefix(body, "connect?") {
 		var err error
 		if body, err = unseal(body); err != nil {
@@ -97,17 +100,43 @@ func parseLink(link string) (conn, error) {
 		return s
 	}
 	c := conn{Line: line, Host: strings.Trim(unq(q["host"]), "[]"), Port: q["peer"], Password: unq(q["password"])}
+	return c, c.check()
+}
+
+// check: what every link needs, whatever its form
+func (c conn) check() error {
 	if _, err := strconv.Atoi(c.Port); c.Host == "" || err != nil {
-		return conn{}, errors.New("В ссылке нет адреса или порта сервера.")
+		return errors.New("В ссылке нет адреса или порта сервера.")
 	}
 	if c.Password == "" {
-		return conn{}, errors.New("В ссылке нет пароля.")
+		return errors.New("В ссылке нет пароля.")
 	}
 	if !reachable(c.Host) {
-		return conn{}, fmt.Errorf("Адрес сервера в ссылке, %s, внутренний (сеть сервера или туннель): ретрансляторы VK до него "+
+		return fmt.Errorf("Адрес сервера в ссылке, %s, внутренний (сеть сервера или туннель): ретрансляторы VK до него "+
 			"не дойдут. Возьмите ссылку в панели сервера, открытой по его внешнему адресу.", c.Host)
 	}
-	return c, nil
+	return nil
+}
+
+// parseShortLink: csqtt://PASSWORD@HOST:PORT — the short form the 2.0 and 2.1 apps read too (a sealed link has no @)
+func parseShortLink(body string) (conn, error) {
+	unq := func(s string) string {
+		if u, err := url.PathUnescape(s); err == nil {
+			return u
+		}
+		return s
+	}
+	at := strings.LastIndex(body, "@")
+	pw, hp := body[:at], strings.TrimRight(body[at+1:], "/")
+	var host, port string
+	if strings.HasPrefix(hp, "[") {
+		h, rest, _ := strings.Cut(hp[1:], "]")
+		host, port = h, strings.TrimPrefix(rest, ":")
+	} else if i := strings.LastIndex(hp, ":"); i >= 0 {
+		host, port = hp[:i], hp[i+1:]
+	}
+	c := conn{Line: "2.1", Host: unq(host), Port: port, Password: unq(pw)}
+	return c, c.check()
 }
 
 func reachable(host string) bool {
