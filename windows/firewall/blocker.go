@@ -93,10 +93,12 @@ func registerBaseObjects(session uintptr) (*baseObjects, error) {
 	return bo, nil
 }
 
-// Enable blocks everything but the tunnel interface (luid), the program clientExe, loopback, DHCP, NDP and the LAN,
+// Enable blocks everything but the tunnel interface (luid), the programs clientExes, loopback, DHCP, NDP and the LAN,
 // replacing in one transaction what an earlier Enable left.
-// dnsServers, when given, are the only DNS servers anything but clientExe may reach, LAN ones included.
-func Enable(luid uint64, clientExe string, dnsServers []netip.Addr) error {
+// dnsServers, when given, are the only DNS servers anything but clientExes may reach, LAN ones included.
+// csq-socks: every bundled client, not only the running one — a client chosen later (another link, the 2.0/2.1
+// switch) still gets out under filters an earlier tun left on.
+func Enable(luid uint64, clientExes []string, dnsServers []netip.Addr) error {
 	session, err := openSession()
 	if err != nil {
 		return err
@@ -110,8 +112,10 @@ func Enable(luid uint64, clientExe string, dnsServers []netip.Addr) error {
 		if err != nil {
 			return err
 		}
-		if err := permitApp(session, bo, 15, clientExe); err != nil {
-			return err
+		for _, exe := range clientExes {
+			if err := permitApp(session, bo, 15, exe); err != nil {
+				return err
+			}
 		}
 		if len(dnsServers) > 0 {
 			if err := blockDNS(dnsServers, session, bo, 15, 14); err != nil {

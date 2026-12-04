@@ -20,7 +20,7 @@ type settings struct {
 	Streams int    `json:"streams,omitempty"`
 }
 
-const dnsForms = "default, an IPv4 address (1.1.1.1 or 1.1.1.1,8.8.8.8), tls://IP[:PORT][#NAME] (DoT) or https://URL (DoH) — the tunnel carries IPv4 only"
+const dnsForms = "default, адрес IPv4 (1.1.1.1 или 1.1.1.1,8.8.8.8), tls://IP[:ПОРТ][#ИМЯ] (DoT) или https://адрес (DoH). Туннель передаёт только IPv4"
 
 func loadOpts() settings {
 	var o settings
@@ -49,7 +49,7 @@ func (o settings) eff() settings {
 
 func (o settings) String() string {
 	e := o.eff()
-	return fmt.Sprintf("mtu %d · dns %s · port %d · streams %d", e.MTU, e.DNS, e.Port, e.Streams)
+	return fmt.Sprintf("-mtu %d · -dns %s · -port %d · -streams %d", e.MTU, e.DNS, e.Port, e.Streams)
 }
 
 // dotAddr: tls://IP[:PORT][#NAME] → "IP:PORT", the name to verify (the IP when none)
@@ -95,13 +95,13 @@ func checkDNS(v string) (string, error) {
 		for _, a := range strings.Split(v, ",") {
 			ip, err := netip.ParseAddr(strings.TrimSpace(a))
 			if err != nil || !ip.Is4() {
-				return "", fmt.Errorf("-dns takes %s", dnsForms)
+				return "", fmt.Errorf("-dns принимает: %s.", dnsForms)
 			}
 			ips = append(ips, ip.String())
 		}
 		return strings.Join(ips, ","), nil
 	}
-	return "", fmt.Errorf("-dns takes %s", dnsForms)
+	return "", fmt.Errorf("-dns принимает: %s.", dnsForms)
 }
 
 func applyOpts(o settings, args []string) (settings, error) {
@@ -114,11 +114,11 @@ func applyOpts(o settings, args []string) (settings, error) {
 		}
 		k, v, eq := strings.Cut(a, "=")
 		if _, known := ranges[k]; !known && k != "dns" {
-			return o, fmt.Errorf("unknown setting -%s — csq-socks set takes -mtu -dns -port -streams (or -reset)", k)
+			return o, fmt.Errorf("Нет настройки -%s: csq-socks set принимает -mtu -dns -port -streams (или -reset).", k)
 		}
 		if !eq {
 			if i+1 >= len(args) {
-				return o, fmt.Errorf("-%s needs a value", k)
+				return o, fmt.Errorf("Для -%s нужно значение.", k)
 			}
 			i++
 			v = args[i]
@@ -138,7 +138,7 @@ func applyOpts(o settings, args []string) (settings, error) {
 			r := ranges[k]
 			var err error
 			if n, err = strconv.Atoi(v); err != nil || n < r[0] || n > r[1] {
-				return o, fmt.Errorf("-%s takes %d–%d (or default)", k, r[0], r[1])
+				return o, fmt.Errorf("-%s: от %d до %d (или default).", k, r[0], r[1])
 			}
 		}
 		switch k {

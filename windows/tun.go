@@ -70,7 +70,7 @@ func physicalNet() (physical, error) {
 		}
 	}
 	if best == nil {
-		return physical{}, errors.New("no default route — is the network connected?")
+		return physical{}, errors.New("Нет маршрута по умолчанию: сеть подключена?")
 	}
 	addrs, err := winipcfg.GetUnicastIPAddressTable(windows.AF_INET)
 	if err != nil {
@@ -82,7 +82,7 @@ func physicalNet() (physical, error) {
 			return physical{ip: a.Address.Addr(), alias: iface.Alias()}, nil
 		}
 	}
-	return physical{}, fmt.Errorf("the default route's interface %s has no IPv4 address", iface.Alias())
+	return physical{}, fmt.Errorf("У интерфейса маршрута по умолчанию, %s, нет адреса IPv4", iface.Alias())
 }
 
 // the kill switch is on while this file exists: written once the filters are in, removed with them (1.0.1's marker
@@ -113,7 +113,7 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	mtu := envInt("MTU", o.MTU)
 	dev, err := tun.CreateTUN(adapter, mtu)
 	if err != nil {
-		return fail("the tunnel adapter (wintun.dll next to csq-socks.exe?): " + err.Error())
+		return fail("Адаптер туннеля (wintun.dll лежит рядом с csq-socks.exe?): " + err.Error())
 	}
 	cleanup := func(why string) error {
 		if !keep {
@@ -124,7 +124,7 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	}
 	luid := winipcfg.LUID(dev.(*tun.NativeTun).LUID())
 	if err := luid.SetIPAddresses([]netip.Prefix{netip.PrefixFrom(tip, 32)}); err != nil {
-		return cleanup("tunnel address: " + err.Error())
+		return cleanup("Адрес туннеля: " + err.Error())
 	}
 	if ipif, err := luid.IPInterface(windows.AF_INET); err == nil {
 		ipif.NLMTU, ipif.UseAutomaticMetric, ipif.Metric = uint32(mtu), false, 1 // metric 1: its DNS is asked first
@@ -132,14 +132,14 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	}
 	for _, r := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
 		if err := luid.AddRoute(netip.MustParsePrefix(r), netip.IPv4Unspecified(), 0); err != nil {
-			return cleanup("route " + r + ": " + err.Error())
+			return cleanup("Маршрут " + r + ": " + err.Error())
 		}
 	}
 
 	// the pump: one socket; the client's port can change when the client restarts on another network
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		return cleanup("pump socket: " + err.Error())
+		return cleanup("Сокет обмена: " + err.Error())
 	}
 	uc.SetReadBuffer(4 << 20)
 	uc.SetWriteBuffer(4 << 20)
@@ -204,8 +204,8 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	if dohHost != "" && bootstrap.IsValid() {
 		setup = append(append([]netip.Addr{}, allowDNS...), bootstrap)
 	}
-	if err := firewall.Enable(uint64(luid), clientPath, setup); err != nil {
-		return cleanup("kill switch: " + err.Error())
+	if err := firewall.Enable(uint64(luid), clientExes(), setup); err != nil {
+		return cleanup("Блокировка: " + err.Error())
 	}
 	os.WriteFile(killSwitchMarker(), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
 
@@ -220,20 +220,20 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 			ips, err := res.LookupNetIP(ctx, "ip4", dohHost)
 			cancel()
 			if err != nil || len(ips) == 0 {
-				return cleanup(fmt.Sprintf("could not look up %s at %s: %v", dohHost, bootstrap, err))
+				return cleanup(fmt.Sprintf("Не удалось найти адрес %s через %s: %v", dohHost, bootstrap, err))
 			}
 			pin, dial := ips[0].String(), dialTCP
 			dialTCP = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				_, port, _ := net.SplitHostPort(addr)
 				return dial(ctx, network, net.JoinHostPort(pin, port))
 			}
-			if err := firewall.Enable(uint64(luid), clientPath, allowDNS); err != nil { // the server's DNS out again
-				return cleanup("kill switch: " + err.Error())
+			if err := firewall.Enable(uint64(luid), clientExes(), allowDNS); err != nil { // the server's DNS out again
+				return cleanup("Блокировка: " + err.Error())
 			}
 		}
 		pc, err := net.ListenPacket("udp", "127.0.0.1:53")
 		if err != nil {
-			return cleanup("the DNS forwarder needs 127.0.0.1:53, which is taken: " + err.Error())
+			return cleanup("Пересылке DNS нужен 127.0.0.1:53, а он занят: " + err.Error())
 		}
 		r := newResolver(spec, dialTCP)
 		go r.serveDNS(pc)
@@ -241,7 +241,7 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	}
 	if adapterDNS != nil {
 		if err := luid.SetDNS(windows.AF_INET, adapterDNS, nil); err != nil {
-			return cleanup("adapter DNS: " + err.Error())
+			return cleanup("DNS адаптера: " + err.Error())
 		}
 	}
 
@@ -252,9 +252,11 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	// the client's sockets are bound to the physical address: when that changes (another Wi-Fi, a new lease, a
 	// cable) the client is started again on the new one. The filters stay all along: blocked meanwhile, not leaked.
 	blocked := func(why string) {
-		st.Phase, st.Detail = "blocked", why+" — traffic is blocked until csq-socks down"
+		st.Phase, st.Detail = "blocked", why+" — трафик заблокирован до csq-socks down"
 		writeState(*st)
 	}
+	// the running client's exit, held here: stop() reads cl.exited, so it is never set to nil on the client itself
+	exited := cl.exited
 	for tick := time.NewTicker(5 * time.Second); ; {
 		select {
 		case f := <-cl.found: // a client started again is through
@@ -266,25 +268,23 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 			}
 			st.Phase, st.TIP, st.Detail = "up", tip.String(), ""
 			writeState(*st)
-		case <-cl.exited:
-			blocked("the client exited")
-			cl.exited = nil // a nil channel: from here on, only a network change starts it again
+		case <-exited:
+			blocked("Клиент завершился")
+			exited = nil // a nil channel: from here on, only a network change starts it again
 		case <-tick.C:
 			p, err := physicalNet()
 			if err != nil || p.ip == ph.ip {
 				continue
 			}
 			ph = p
-			st.Phase, st.Phys, st.Detail = "reconnecting", p.alias+" "+p.ip.String(), "the network changed"
+			st.Phase, st.Phys, st.Detail = "reconnecting", p.alias+" "+p.ip.String(), "Сеть сменилась"
 			writeState(*st)
-			if cl.exited != nil {
-				cl.proc.Kill()
-				<-cl.exited
-			}
+			cl.stop() // as the app stops it: it leaves its VK call and releases its relays
 			if cl, err = restart(p.ip); err != nil {
-				blocked("could not start the client again: " + err.Error())
+				blocked("Не удалось снова запустить клиент: " + err.Error())
 				cl = &clientRun{}
 			}
+			exited = cl.exited
 		}
 	}
 }
@@ -295,7 +295,7 @@ func exitIPDirect() string {
 	req.Header.Set("User-Agent", "curl/8")
 	r, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
-		return "(no answer yet)"
+		return "пока нет ответа"
 	}
 	defer r.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(r.Body, 256))

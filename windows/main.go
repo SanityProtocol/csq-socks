@@ -3,35 +3,42 @@
 // userspace TCP/IP stack in this program is the other end of that port — so only what you point at the proxy uses the
 // tunnel; the machine's own routing is untouched, and no admin rights or driver are needed.
 //
-//	csq-socks set          — paste a csqtt:// link (2.1 plain or 2.5 sealed); saved to data\conn.json next to this
+//	csq-socks set          — paste a csqtt:// link (2.0/2.1 plain, or 2.5/2.6 sealed); saved to data\conn.json next to this
 //	                         program (paths.go: everything csq-socks keeps is in its folder)
+//	csq-socks set -token   — paste your VK token, or the whole address the VK sign-in ended on (README: how to get it),
+//	                         at the prompt or through a pipe — never as an argument, which shell history keeps; saved to
+//	                         data\vk.json. The client makes its own VK call on that account («Свой звонок»): a link's VK
+//	                         hashes are not used.
 //	csq-socks set -mtu N -dns X -port N -streams N
 //	                       — settings, kept in settings.json beside it (a new link keeps them); with a link saved, no paste.
 //	                         -dns: default (the server's DNS), an IP or IP,IP, tls://IP[:PORT][#NAME] (DoT),
 //	                         https://URL (DoH). -X default, or -reset for all.
-//	csq-socks set -hash H  — add VK call hashes to the saved link: space or comma separated, a …/call/join/<hash> link
-//	                         as well; repeatable, duplicates skipped. Taken at the next up/tun.
 //	csq-socks up [PORT]    — connect; then use socks5h://127.0.0.1:PORT
 //	csq-socks tun          — connect as a full tunnel instead (admin terminal): ALL traffic goes through csqtt, no
 //	                         proxy to set; only the client's own VK/TURN traffic leaves directly. If the tunnel dies,
 //	                         traffic is blocked (kill switch) until csq-socks down. See tun.go.
-//	csq-socks status       — client state, tunnel address, exit IP through the proxy, log tail
+//	csq-socks status       — client state, tunnel address, the VK account (its id, never the token), exit IP, log tail
 //	csq-socks down         — disconnect (after tun: from an admin terminal, it lifts the kill switch). After that,
 //	                         deleting the folder removes csq-socks.
 //
 // env (one run, over the settings): PORT (1089), N client streams (10), MTU (1500), DNS (as -dns), WAIT seconds to wait
 //
-//	for the tunnel (240; VK pauses 30–60 s on a flood), DEVID device id a 2.1 server binds the password to (csq-socks).
+//	for the tunnel (240; VK pauses 30–60 s on a flood), DEVID device id (the one in data\device, random per install): a
+//	2.0/2.1 server binds the password to it, and its client shows it to VK as the call's device.
 //
-// 2.1 and 2.5 do not talk to each other: the link's form picks the client (client-2.1.9.exe or client-2.5.3.exe,
-// next to this program). The connection lives in a background csq-socks process ("csq-socks daemon"), which holds
+// 2.0/2.1 and 2.5/2.6 do not talk to each other: the link's form picks the client (client-2.5.3.exe for a sealed
+// link; for a readable one client-2.1.9.exe, or client-2.0.0.exe once a 2.0 server refused it — next to this program). The connection lives in a background csq-socks process ("csq-socks daemon"), which holds
 // the client in a job object: the client goes when it goes.
 package main
 
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +51,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -52,7 +60,12 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const version = "1.0.4"
+const version = "1.1.0"
+
+// helpText: the full guide, in Russian (csq-socks help)
+//
+//go:embed help.txt
+var helpText string
 
 type state struct {
 	Pid    int      `json:"pid"`
@@ -80,28 +93,31 @@ func main() {
 		if len(args) > 1 {
 			os.Setenv("PORT", args[1])
 		}
-		err = up("socks")
+		err = connect("socks")
 	case "tun":
 		if !elevated() {
-			err = fmt.Errorf("csq-socks tun needs an admin terminal (Run as administrator, or Windows' sudo)")
+			err = fmt.Errorf("csq-socks tun запускается из терминала администратора («Запуск от имени администратора» или sudo в Windows).")
 		} else {
-			err = up("tun")
+			err = connect("tun")
 		}
 	case "status":
 		status()
 	case "down":
 		if s, ok := readState(); (killSwitchOn() || ok && s.Mode == "tun") && !elevated() {
-			err = fmt.Errorf("after tun, csq-socks down needs an admin terminal (it lifts the kill switch)")
+			err = fmt.Errorf("После tun csq-socks down запускается из терминала администратора: он снимает блокировку.")
 			break
 		}
 		down()
-		fmt.Println("down")
+		fmt.Println("Отключено.")
 	case "daemon":
 		err = daemon(args[1:])
 	case "version":
 		fmt.Println("csq-socks", version)
+	case "help", "-help", "--help", "-h", "/?":
+		fmt.Print("csq-socks " + version + "\n\n" + helpText)
 	default:
-		fmt.Println("usage: csq-socks set | up [PORT] | tun | status | down")
+		fmt.Println("Команды: csq-socks up [ПОРТ] | tun | status | down | set | set -token | set -mtu N -dns X -port N -streams N | set -reset")
+		fmt.Println("Справка: .\\csq-socks help")
 		os.Exit(2)
 	}
 	if err != nil {
@@ -124,78 +140,224 @@ func envInt(k string, def int) int {
 	return def
 }
 
+const (
+	noToken  = "Нет входа в VK: csq-socks set -token."
+	tokenArg = "После -token адрес не нужен: csq-socks сам попросит войти и покажет шаги, и адрес не останется в истории команд. " +
+		"Запустите: csq-socks set -token"
+	vkURL = "https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html" +
+		"&display=page&response_type=token&revoke=1&v=5.199"
+)
+
+// stdin: one reader for every question, so a pipe's next answer is not lost in a reader thrown away
+var stdin = bufio.NewReaderSize(os.Stdin, 1<<16)
+
+// errVKRefused: VK refused the saved sign-in (API 5); it is forgotten, and connect asks for a new one
+var errVKRefused = errors.New("VK не принял вход")
+
+// connect: up or tun, with what they need asked first — the link, the VK sign-in — and once more after a new sign-in
+// when VK refused the saved one (asked only at a console)
+func connect(mode string) error {
+	if _, err := loadConn(); err != nil {
+		if err := askLink(); err != nil {
+			return err
+		}
+		fmt.Println()
+	}
+	if _, err := loadToken(); err != nil {
+		if err := askVK(); err != nil {
+			return err
+		}
+		fmt.Println()
+	}
+	err := up(mode)
+	if !errors.Is(err, errVKRefused) {
+		return err
+	}
+	if !console() {
+		return fmt.Errorf("Войдите в VK снова: csq-socks set -token.")
+	}
+	if killSwitchOn() { // the browser cannot reach VK through it
+		return fmt.Errorf("Войдите в VK снова, но сначала снимите блокировку прошлого tun: csq-socks down, затем csq-socks tun.")
+	}
+	windows.FlushConsoleInputBuffer(windows.Handle(os.Stdin.Fd())) // keys pressed while up waited do not answer it
+	fmt.Println()
+	fmt.Println("Войдите в VK снова.")
+	if err := askVK(); err != nil {
+		return err
+	}
+	fmt.Println()
+	return up(mode)
+}
+
+func console() bool {
+	var mode uint32
+	return windows.GetConsoleMode(windows.Handle(os.Stdin.Fd()), &mode) == nil
+}
+
+// askLink: the link; a wrong paste is explained and asked again, an empty line gives up
+func askLink() error {
+	fmt.Println("Нужна ссылка csqtt:// на сервер — её выдаёт администратор сервера.")
+	fmt.Println("Вставьте ссылку и нажмите Enter:")
+	for {
+		line, _ := stdin.ReadString('\n') // a last line without its newline counts too
+		if strings.TrimSpace(line) == "" {
+			return fmt.Errorf("Ссылка не вставлена — ничего не сохранено.")
+		}
+		c, err := parseLink(line)
+		if err != nil {
+			fmt.Println(err)
+			fmt.Println("Вставьте ссылку ещё раз (пустая строка — выйти):")
+			continue
+		}
+		device()
+		if err := saveConn(c); err != nil {
+			return err
+		}
+		fmt.Printf("Ссылка сохранена: сервер csqtt %s, %s:%s.\n", c.lineName(), c.Host, c.Port)
+		return nil
+	}
+}
+
+// askVK: the VK sign-in, with the steps on the screen; the paste is not echoed (it is a key to the account)
+func askVK() error {
+	fmt.Print(`Нужен вход в VK: csq-socks создаёт звонок VK на вашем аккаунте, и туннель идёт через этот звонок.
+Лучше отдельный аккаунт: VK может принять такие звонки за автоматические действия и ограничить аккаунт.
+
+  1. Откройте в браузере адрес:
+     ` + vkURL + `
+  2. Войдите в VK и разрешите доступ.
+  3. Откроется страница с просьбой не копировать адрес для сторонних сайтов. Скопируйте весь адрес из адресной
+     строки: он начинается с https://oauth.vk.ru/blank.html#access_token=
+     Это ключ к аккаунту — никому его не давайте. csq-socks хранит его только здесь и отправляет только в VK.
+
+Вставьте адрес и нажмите Enter (на экране он не появится):
+`)
+	for {
+		text, _ := readHidden()
+		if strings.TrimSpace(text) == "" {
+			return fmt.Errorf("Ничего не вставлено — вход не сохранён.")
+		}
+		tok, err := parseToken(text)
+		if err != nil {
+			fmt.Println(err)
+			fmt.Println("Вставьте адрес ещё раз (пустая строка — выйти):")
+			continue
+		}
+		if err := ensureData(); err != nil {
+			return err
+		}
+		b, _ := json.Marshal(tok)
+		if err := writeFile(vkPath, append(b, '\n')); err != nil {
+			return err
+		}
+		fmt.Printf("Вход в VK сохранён: аккаунт %s.\n", tok.account())
+		return nil
+	}
+}
+
+// writeFile: through a temporary file and a rename, so a process ending midway never leaves a file cut short
+func writeFile(path string, b []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func setLink(flags []string) error {
-	var hashArgs, optArgs []string
+	var optArgs []string
+	tokSet := false
 	for i := 0; i < len(flags); i++ {
-		if k, v, eq := strings.Cut(strings.TrimLeft(flags[i], "-"), "="); k == "hash" {
-			if !eq {
-				if i+1 >= len(flags) {
-					return fmt.Errorf("-hash needs a value")
-				}
-				i++
-				v = flags[i]
+		k, _, eq := strings.Cut(strings.TrimLeft(flags[i], "-"), "=")
+		switch k {
+		case "hash":
+			return fmt.Errorf("-hash больше нет: csq-socks сам создаёт звонок VK на вашем аккаунте, хеши не нужны.")
+		case "token":
+			if eq || i+1 < len(flags) && !strings.HasPrefix(flags[i+1], "-") {
+				return fmt.Errorf("%s", tokenArg)
 			}
-			hashArgs = append(hashArgs, v)
+			tokSet = true
 			continue
 		}
 		optArgs = append(optArgs, flags[i])
 	}
 	// all checked before anything is written
-	var c conn
-	var hashes []string
-	if len(hashArgs) > 0 {
-		var err error
-		if hashes, err = parseHashes(hashArgs); err != nil {
-			return err
-		}
-		if c, err = loadConn(); err != nil {
-			return fmt.Errorf("no link saved to add hashes to — run csq-socks set first")
-		}
-	}
 	o, err := applyOpts(loadOpts(), optArgs)
 	if err != nil {
 		return err
 	}
-	if err := ensureData(); err != nil {
-		return err
-	}
 	if len(optArgs) > 0 {
+		if err := ensureData(); err != nil {
+			return err
+		}
 		if err := saveOpts(o); err != nil {
 			return err
 		}
-		fmt.Println("settings: " + o.String())
+		fmt.Println("Настройки: " + o.String())
 	}
-	if len(hashes) > 0 {
-		n := c.addHashes(hashes)
-		if err := saveConn(c); err != nil {
-			return err
-		}
-		fmt.Printf("VK hashes: %d added, %d in all — taken at the next csq-socks up/tun\n", n, len(c.Hashes))
+	if tokSet {
+		return askVK()
 	}
-	if len(flags) > 0 {
-		if b, err := os.ReadFile(cfgPath); err == nil && len(b) > 0 {
-			return nil
-		}
+	if _, err := loadConn(); err == nil && len(optArgs) > 0 {
+		return nil
 	}
-	fmt.Println("Paste the csqtt:// link, then Enter:")
-	line, err := bufio.NewReaderSize(os.Stdin, 1<<16).ReadString('\n')
-	if err != nil && strings.TrimSpace(line) == "" {
-		if len(flags) > 0 {
-			return fmt.Errorf("no link pasted — only the settings are saved; run csq-socks set to paste it")
-		}
-		return fmt.Errorf("no link pasted — nothing saved")
-	}
-	if c, err = parseLink(line); err != nil {
+	if err := askLink(); err != nil {
 		return err
 	}
-	if err := saveConn(c); err != nil {
-		return err
-	}
-	fmt.Printf("saved: csqtt %s server %s:%s, %d VK hash(es) — in %s\n", c.Line, c.Host, c.Port, len(c.Hashes), cfgPath)
-	if len(c.Hashes) == 0 {
-		fmt.Println("the link carries no VK call hashes — add yours: csq-socks set -hash HASH")
+	if _, err := loadToken(); err != nil {
+		fmt.Println("Войти в VK csq-socks попросит при первом up или tun.")
 	}
 	return nil
+}
+
+// readHidden: one line from the console with its echo off (a token is a key to the whole VK account); piped, as it is
+func readHidden() (string, error) {
+	h := windows.Handle(os.Stdin.Fd())
+	var mode uint32
+	if windows.GetConsoleMode(h, &mode) == nil {
+		windows.SetConsoleMode(h, mode&^windows.ENABLE_ECHO_INPUT)
+		defer func() {
+			windows.SetConsoleMode(h, mode)
+			fmt.Println()
+		}()
+	}
+	return stdin.ReadString('\n')
+}
+
+// device: this install's device id, random, made once (1.0.x passed "csq-socks" for everyone, and a 2.0/2.1 server
+// lets only one password hold an id). Its own file, not settings.json, which -reset clears.
+func device() string {
+	if b, err := os.ReadFile(devPath); err == nil {
+		// only id characters: a file the hint had a user write (PowerShell's echo: UTF-16, a BOM, CRLF) still works
+		id := strings.Map(func(r rune) rune {
+			if r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+				return r
+			}
+			return -1
+		}, string(b))
+		if id != "" {
+			return id
+		}
+	}
+	r := make([]byte, 8)
+	rand.Read(r)
+	id := hex.EncodeToString(r)
+	if ensureData() == nil {
+		os.WriteFile(devPath, []byte(id+"\n"), 0o600)
+	}
+	return id
+}
+
+func loadToken() (vkToken, error) {
+	var v vkToken
+	b, err := os.ReadFile(vkPath)
+	if err != nil || len(b) == 0 {
+		return v, fmt.Errorf("%s", noToken)
+	}
+	if err := json.Unmarshal(b, &v); err != nil || v.Token == "" {
+		return v, fmt.Errorf("%s", noToken)
+	}
+	return v, nil
 }
 
 func saveConn(c conn) error {
@@ -203,14 +365,14 @@ func saveConn(c conn) error {
 		return err
 	}
 	b, _ := json.Marshal(c)
-	return os.WriteFile(cfgPath, append(b, '\n'), 0o600)
+	return writeFile(cfgPath, append(b, '\n'))
 }
 
 func loadConn() (conn, error) {
 	var c conn
 	b, err := os.ReadFile(cfgPath)
 	if err != nil || len(b) == 0 {
-		return c, fmt.Errorf("no connection saved — run: csq-socks set")
+		return c, fmt.Errorf("Нет ссылки на сервер: csq-socks set.")
 	}
 	return c, json.Unmarshal(b, &c)
 }
@@ -261,11 +423,12 @@ func up(mode string) error {
 	if err != nil {
 		return err
 	}
-	if len(c.Hashes) == 0 {
-		return fmt.Errorf("the saved link has no VK call hashes — add yours: csq-socks set -hash HASH")
+	tok, err := loadToken()
+	if err != nil {
+		return err
 	}
 	if s, ok := readState(); ok && alive(s.Pid) {
-		return fmt.Errorf("already up (%s) — csq-socks down first", s.Mode)
+		return fmt.Errorf("Уже подключено (%s): сначала csq-socks down.", s.Mode)
 	}
 	port := envInt("PORT", loadOpts().eff().Port)
 	if _, err := checkDNS(env("DNS", loadOpts().eff().DNS)); err != nil {
@@ -275,11 +438,15 @@ func up(mode string) error {
 	// tun that fails leaves it on; up cannot run under it
 	ks := killSwitchOn()
 	if ks && mode != "tun" {
-		return fmt.Errorf("the kill switch of an earlier csq-socks tun is still on and blocks traffic — run csq-socks down from an admin terminal first")
+		return fmt.Errorf("Блокировка прошлого csq-socks tun всё ещё включена и не пропускает трафик: сначала выполните csq-socks down из терминала администратора.")
 	}
 	if mode != "tun" {
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
-			return fmt.Errorf("port %d is in use — pick another: csq-socks up PORT", port)
+			next := port + 1
+			if next > 65535 {
+				next = 1095
+			}
+			return fmt.Errorf("Порт %d занят: укажите другой, например csq-socks up %d.", port, next)
 		} else {
 			l.Close()
 		}
@@ -306,43 +473,108 @@ func up(mode string) error {
 	pid := cmd.Process.Pid
 	cmd.Process.Release()
 	peer := net.JoinHostPort(c.Host, c.Port)
-	fmt.Printf("connecting to %s (csqtt %s)…\n", peer, c.Line)
+	fmt.Printf("Подключение к %s (csqtt %s) через звонок VK на аккаунте %s.\n", peer, c.shown(), tok.account())
+	switchNote := func() { // the daemon found the other readable version
+		if n, err := loadConn(); err == nil && n.Line != c.Line {
+			fmt.Printf("Это сервер csqtt %s: запущен его клиент (для этой ссылки запомнено).\n", n.Line)
+		}
+	}
 	wait := envInt("WAIT", 240)
 	for i := 0; i < wait*4; i++ {
 		time.Sleep(250 * time.Millisecond)
 		s, ok := readState()
 		if ok && s.Pid == pid && s.Phase == "up" && mode == "tun" {
-			fmt.Printf("up (full tunnel): %s %s, DNS %s; physical network %s\n", adapter, s.TIP, strings.Join(s.DNS, ","), s.Phys)
-			fmt.Printf("exit IP: %s\n", exitIPDirect())
+			switchNote()
+			fmt.Printf("Подключено, весь трафик идёт через туннель: %s %s, DNS %s; сеть %s.\n", adapter, s.TIP, strings.Join(s.DNS, ","), s.Phys)
+			fmt.Printf("Внешний IP: %s\n", exitIPDirect())
 			return nil
 		}
 		if ok && s.Pid == pid && s.Phase == "up" {
-			fmt.Printf("up: tunnel %s, DNS %s — SOCKS5 on 127.0.0.1:%d (use socks5h:// so names resolve through the tunnel)\n",
+			switchNote()
+			fmt.Printf("Подключено: туннель %s, DNS %s. Прокси SOCKS5 — 127.0.0.1:%d (указывайте socks5h, чтобы и имена шли через туннель).\n",
 				s.TIP, strings.Join(s.DNS, ","), s.Port)
 			return nil
 		}
 		if (ok && s.Pid == pid && s.Phase == "failed") || !alive(pid) {
-			fmt.Printf("%s — client log tail:\n", firstNonEmpty(s.Detail, "the connection stopped"))
+			switchNote()
+			fmt.Println(sentence(firstNonEmpty(s.Detail, "Соединение прервалось")) + " Последние строки лога клиента:")
 			logTail(20)
+			refused := printVKHint()
 			giveUp(mode, ks)
-			return fmt.Errorf("not connected")
+			return notConnected(refused)
 		}
 	}
-	fmt.Printf("no tunnel after %ds — client log tail:\n", wait)
+	switchNote()
+	fmt.Printf("Туннель не поднялся за %d с. Последние строки лога клиента:\n", wait)
 	logTail(20)
+	refused := printVKHint()
 	if b, err := os.ReadFile(logPath); err == nil && noReply(string(b)) {
-		fmt.Printf("the server never answered — a csqtt %s link reaches only a %s server, and 2.1 and 2.5 do not talk to\n"+
-			"each other: if this server runs the other version, get its current link and run csq-socks set\n", c.Line, c.Line)
+		fmt.Println("Сервер ни разу не ответил. Нечитаемая ссылка (csqtt 2.5/2.6) работает только с сервером 2.5 или 2.6, читаемая\n" +
+			"(2.0/2.1) — только с 2.0 или 2.1. Если версия сервера другая, возьмите его новую ссылку: csq-socks set.")
 	}
 	giveUp(mode, ks)
-	return fmt.Errorf("not connected")
+	return notConnected(refused)
 }
 
-// noReply: every session's handshake got nothing back ("входящих 0") — most often a 2.5 link to a 2.1 server or the reverse
+// noReply: every session's handshake got nothing back ("входящих 0") — most often a sealed (2.5/2.6) link to a 2.0/2.1 server or the reverse
 var reIncoming = regexp.MustCompile(`входящих [1-9]`)
 
 func noReply(log string) bool {
 	return strings.Contains(log, "входящих 0") && !reIncoming.MatchString(log)
+}
+
+// vkHint: the client stopped on VK's answer to the account — its last line is "[ФАТАЛ] … API <code>: …"
+var reFatalAPI = regexp.MustCompile(`\[ФАТАЛ\] .*API ([0-9]+):`)
+
+func vkHint(log string) string {
+	m := reFatalAPI.FindAllStringSubmatch(log, -1)
+	if m == nil {
+		return ""
+	}
+	switch m[len(m)-1][1] {
+	case "5":
+		return "VK не принял вход: из аккаунта вышли на всех устройствах, сменили пароль или убрали доступ."
+	case "14":
+		return "VK просит у аккаунта капчу, а показать её csq-socks не может. Подождите несколько минут и подключитесь\n" +
+			"снова. Если VK продолжит просить, войдите этим аккаунтом на vk.com в браузере или войдите в csq-socks\n" +
+			"другим аккаунтом: csq-socks set -token."
+	case "17":
+		return "VK просит подтвердить аккаунт: войдите им на vk.com в браузере, сделайте, что он просит, и подключитесь снова."
+	}
+	return ""
+}
+
+// printVKHint: what the log says to do; true when VK refused the saved sign-in (API 5)
+func printVKHint() bool {
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		return false
+	}
+	if h := vkHint(string(b)); h != "" {
+		fmt.Println(h)
+	}
+	devHint(string(b))
+	m := reFatalAPI.FindAllStringSubmatch(string(b), -1)
+	return m != nil && m[len(m)-1][1] == "5"
+}
+
+// notConnected: after a failed up — a sign-in VK refused is forgotten, so connect asks for a new one
+func notConnected(refused bool) error {
+	if refused {
+		os.Remove(vkPath)
+		return errVKRefused
+	}
+	return fmt.Errorf("Не подключено.")
+}
+
+// devHint: a 2.0/2.1 server holds this link for another device id — a server run by swg-panel moves it to the new
+// device itself, others refuse (stock csqtt binds a password to the first device id it sees)
+func devHint(log string) {
+	if strings.Contains(log, "пароль привязан к другому устройству") && !strings.Contains(log, "Tunnel IP:") {
+		fmt.Printf("Сервер закрепил эту ссылку за другим устройством (номер устройства csq-socks — в файле %s).\n"+
+			"Если ссылкой пользовался csq-socks 1.0, его номер был csq-socks: впишите csq-socks в этот файл и подключитесь снова.\n"+
+			"Иначе попросите у сервера новую ссылку или отвязку.\n", devPath)
+	}
 }
 
 // giveUp: a tun that did not connect leaves the kill switch as it found it — on if an earlier tun left it on
@@ -353,6 +585,14 @@ func giveUp(mode string, ks bool) {
 	}
 }
 
+// sentence: s ending as a sentence — a full stop only when it has no end mark of its own
+func sentence(s string) string {
+	if strings.HasSuffix(s, ".") || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "!") {
+		return s
+	}
+	return s + "."
+}
+
 func firstNonEmpty(a, b string) string {
 	if a != "" {
 		return a
@@ -360,41 +600,68 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+// phaseRU: the daemon's phase, as status shows it
+func phaseRU(p string) string {
+	switch p {
+	case "up":
+		return "работает"
+	case "connecting":
+		return "подключается"
+	case "reconnecting":
+		return "переподключается"
+	case "failed":
+		return "ошибка"
+	}
+	return p
+}
+
 func status() {
 	s, ok := readState()
 	if ok && s.Mode == "tun" && alive(s.Pid) {
 		if s.Phase == "blocked" {
-			fmt.Println("client: not running — " + s.Detail)
+			fmt.Println("Клиент: не запущен — " + s.Detail)
 		} else {
-			fmt.Printf("client: %s (Tunnel IP: %s)\n", s.Phase, s.TIP)
+			if s.TIP == "" {
+				fmt.Println("Клиент: " + phaseRU(s.Phase))
+			} else {
+				fmt.Printf("Клиент: %s, туннель %s\n", phaseRU(s.Phase), s.TIP)
+			}
 		}
-		fmt.Printf("mode: full tunnel (%s), kill switch on; physical network %s\n", adapter, s.Phys)
-		fmt.Println("settings: " + loadOpts().String())
+		fmt.Printf("Режим: весь трафик через туннель (%s), блокировка включена; сеть %s\n", adapter, s.Phys)
+		fmt.Println("Настройки: " + loadOpts().String())
 		if s.Phase == "up" {
-			fmt.Printf("exit IP: %s\n", exitIPDirect())
+			fmt.Printf("Внешний IP: %s\n", exitIPDirect())
 		}
 	} else if killSwitchOn() {
-		fmt.Println("client: not running")
-		fmt.Println("kill switch: ON — traffic is blocked until csq-socks down (admin terminal)")
+		fmt.Println("Клиент: не запущен")
+		fmt.Println("Блокировка: включена — трафик закрыт до csq-socks down (из терминала администратора)")
 	} else if !ok || !alive(s.Pid) {
-		fmt.Println("client: not running")
-		fmt.Println("socks: not running")
+		fmt.Println("Клиент: не запущен")
+		fmt.Println("Прокси: не запущен")
 	} else if s.Phase != "up" {
-		fmt.Println("client: " + s.Phase)
+		fmt.Println("Клиент: " + phaseRU(s.Phase))
 	} else {
-		fmt.Printf("client: running (Tunnel IP: %s)\n", s.TIP)
-		fmt.Printf("socks: 127.0.0.1:%d\n", s.Port)
+		fmt.Printf("Клиент: работает, туннель %s\n", s.TIP)
+		fmt.Printf("Прокси: 127.0.0.1:%d\n", s.Port)
 	}
 	if !(ok && s.Mode == "tun" && alive(s.Pid)) {
-		fmt.Println("settings: " + loadOpts().String())
+		fmt.Println("Настройки: " + loadOpts().String())
+	}
+	if v, err := loadToken(); err == nil {
+		fmt.Println("VK: аккаунт " + v.account())
+	} else {
+		fmt.Println("VK: входа нет — csq-socks up попросит войти")
 	}
 	if ok && s.Mode != "tun" && alive(s.Pid) && s.Phase == "up" {
-		fmt.Printf("exit IP via proxy: %s\n", exitIP(s.Port))
+		fmt.Printf("Внешний IP через прокси: %s\n", exitIP(s.Port))
 	}
-	fmt.Println("files: " + dataDir)
+	fmt.Println("Файлы: " + dataDir)
 	if _, err := os.Stat(logPath); err == nil {
-		fmt.Println("-- client log tail")
+		fmt.Println("Последние строки лога клиента:")
 		logTail(5)
+		if !ok || !alive(s.Pid) || s.Phase == "blocked" || s.Phase == "failed" {
+			printVKHint()
+		}
 	}
 }
 
@@ -405,7 +672,7 @@ func exitIP(port int) string {
 	req.Header.Set("User-Agent", "curl/8")
 	r, err := hc.Do(req)
 	if err != nil {
-		return "(no answer)"
+		return "нет ответа"
 	}
 	defer r.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(r.Body, 256))
@@ -448,9 +715,21 @@ func stopDaemon() {
 		}
 	}
 	if s, ok := readState(); ok && alive(s.Pid) {
+		// first as the app stops its client (it leaves its VK call, releases its relays), then for sure
+		if ev, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, windows.StringToUTF16Ptr(stopEventName(s.Pid))); err == nil {
+			windows.SetEvent(ev)
+			windows.CloseHandle(ev)
+			for i := 0; i < 28 && alive(s.Pid); i++ {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
 		killPid(s.Pid)
 	}
 	os.Remove(filepath.Join(run, "state.json"))
+}
+
+func stopEventName(pid int) string {
+	return fmt.Sprintf(`Local\csq-socks-stop-%d`, pid)
 }
 
 func killPid(pid int) {
@@ -496,21 +775,49 @@ func daemon(args []string) error {
 	if err != nil {
 		return fail(err.Error())
 	}
-	client, v21 := "client-2.1.9.exe", []string{"--password", c.Password, "--device-id", env("DEVID", "csq-socks")}
-	if c.Line == "2.5" {
-		client, v21 = "client-2.5.3.exe", nil
+	tok, err := loadToken()
+	if err != nil {
+		return fail(err.Error())
 	}
-	cargs := append([]string{"--peer", net.JoinHostPort(c.Host, c.Port), "--vk", strings.Join(c.Hashes, ",")}, v21...)
 	o := loadOpts().eff()
-	cargs = append(cargs, "-n", env("N", strconv.Itoa(o.Streams)), "--listen", "127.0.0.1:0")
-	clientPath := filepath.Join(exeDir, client) // tun too: the kill switch lets this exe through, run elevated
+	devID := device()
+	// csq-socks down sets this event: the client then stops as the app stops it (clientRun.stop), and this process ends
+	var current atomic.Pointer[clientRun]
+	if ev, err := windows.CreateEvent(nil, 1, 0, windows.StringToUTF16Ptr(stopEventName(os.Getpid()))); err == nil {
+		go func() {
+			windows.WaitForSingleObject(ev, windows.INFINITE)
+			current.Load().stop()
+			os.Exit(0)
+		}()
+	}
+	var clientPath string // tun too: the kill switch lets this exe through, run elevated
 	var ph physical
+	switched := false
 	start := func(bind netip.Addr) (*clientRun, error) {
-		a := cargs
-		if bind.IsValid() { // tun: its own traffic leaves by the physical network
-			a = append(append([]string{}, cargs...), "--bind-ip", bind.String())
+		client := clientFor(c.Line)
+		clientPath = filepath.Join(exeDir, client)
+		// its own VK call («Свой звонок»): the token comes as the first line on its stdin (startClient)
+		a := []string{"--peer", net.JoinHostPort(c.Host, c.Port), "--vk-hash-mode", "auto_js", "--vk-auth-mode", "auto_js"}
+		if c.Line != "2.5" {
+			a = append(a, "--password", c.Password, "--device-id", env("DEVID", devID))
 		}
-		return startClient(clientPath, a, c.Password)
+		// a new generation each start, as the app does: the server then replaces the last run's streams at once
+		salt := make([]byte, 8)
+		rand.Read(salt)
+		a = append(a, "-n", env("N", strconv.Itoa(o.Streams)), "--listen", "127.0.0.1:0",
+			"--gen", strconv.FormatInt(time.Now().UnixMilli(), 10), "--salt", hex.EncodeToString(salt))
+		if bind.IsValid() { // tun: its own traffic leaves by the physical network
+			a = append(a, "--bind-ip", bind.String())
+		}
+		refusal := ""
+		if !switched {
+			refusal = otherRefusal[c.Line]
+		}
+		cl, err := startClient(clientPath, a, c.Password, tok, refusal)
+		if err == nil {
+			current.Store(cl)
+		}
+		return cl, err
 	}
 	if mode == "tun" {
 		legacyCleanup()
@@ -523,14 +830,39 @@ func daemon(args []string) error {
 		return fail(err.Error())
 	}
 	var f [3]string
-	select {
-	case f = <-cl.found:
-	case <-cl.exited:
-		return fail("the client exited")
+	var deniedFor <-chan time.Time // a refusal the server keeps giving: after 20 s, no use waiting out WAIT
+wait:
+	for {
+		select {
+		case f = <-cl.found:
+			break wait
+		case <-cl.exited:
+			return fail("Клиент завершился")
+		case <-cl.denied:
+			deniedFor = time.After(20 * time.Second)
+		case <-deniedFor:
+			cl.stop()
+			return fail("Сервер отказывает в доступе")
+		case <-cl.refused:
+			// a readable link is a 2.0 or a 2.1 server, in the same form: on the other version's refusal of this
+			// client, once, that version's client — and the link keeps it (conn.json's line) until the next set
+			switched = true
+			cl.stop()
+			if c.Line == "2.1" {
+				c.Line = "2.0"
+			} else {
+				c.Line = "2.1"
+			}
+			saveConn(c)
+			deniedFor = nil
+			if cl, err = start(ph.ip); err != nil {
+				return fail(err.Error())
+			}
+		}
 	}
 	tip, err := netip.ParseAddr(f[1])
 	if err != nil {
-		return fail("bad tunnel IP " + f[1])
+		return fail("Неверный адрес туннеля " + f[1])
 	}
 	cport, _ := strconv.Atoi(f[0])
 	if mode == "tun" {
@@ -557,11 +889,11 @@ func daemon(args []string) error {
 	}
 	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{tip}, dns, envInt("MTU", o.MTU))
 	if err != nil {
-		return fail("network stack: " + err.Error())
+		return fail("Сетевой стек: " + err.Error())
 	}
 	uc, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cport})
 	if err != nil {
-		return fail("client port: " + err.Error())
+		return fail("Порт клиента: " + err.Error())
 	}
 	uc.SetReadBuffer(1 << 20)
 	uc.SetWriteBuffer(1 << 20)
@@ -594,7 +926,7 @@ func daemon(args []string) error {
 	}()
 	ls, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return fail(fmt.Sprintf("port %d: %v", port, err))
+		return fail(fmt.Sprintf("Порт %d: %v", port, err))
 	}
 	dial := func(ctx context.Context, host string, port uint16) (net.Conn, error) {
 		return tnet.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
@@ -614,42 +946,97 @@ func daemon(args []string) error {
 	writeState(st)
 	<-cl.exited
 	ls.Close()
-	return fail("the client exited")
+	return fail("Клиент завершился")
 }
 
 type clientRun struct {
-	found  chan [3]string // client port, tunnel IP, DNS
-	exited chan struct{}
-	proc   *os.Process
+	found   chan [3]string // client port, tunnel IP, DNS
+	exited  chan struct{}
+	refused chan struct{} // the other version's server refused this client (otherRefusal)
+	denied  chan struct{} // any other refusal (FATAL_AUTH): another device, a wrong or expired password
+	proc    *os.Process
+	stdin   io.WriteCloser
 }
 
+// stop: as the app stops it — STOP on its stdin makes it leave its VK call and release its TURN relays (a killed one
+// leaves both to VK's timeouts, held against the account); killed after 5 s
+func (cl *clientRun) stop() {
+	if cl == nil || cl.exited == nil {
+		return
+	}
+	io.WriteString(cl.stdin, "STOP\n")
+	select {
+	case <-cl.exited:
+	case <-time.After(5 * time.Second):
+		cl.proc.Kill()
+		<-cl.exited
+	}
+}
+
+// clientExes: every client this folder holds, for the kill switch
+func clientExes() []string {
+	var out []string
+	for _, n := range []string{"client-2.5.3.exe", "client-2.1.9.exe", "client-2.0.0.exe"} {
+		if p := filepath.Join(exeDir, n); fileExists(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func clientFor(line string) string {
+	switch line {
+	case "2.5":
+		return "client-2.5.3.exe"
+	case "2.0":
+		return "client-2.0.0.exe"
+	}
+	return "client-2.1.9.exe"
+}
+
+// otherRefusal: what a client logs when the server of the other readable version refuses it — the 2.1.9 client at a
+// 2.0 server, the 2.0.0 client at a 2.1 server
+var otherRefusal = map[string]string{"2.1": "доступ запрещён (invalid_worker)", "2.0": "доступ запрещён (protocol_mismatch)"}
+
 // startClient: the client in the job (it goes when this process goes), its output into the log, watched for the
-// UDP port it listens on and the tunnel IP
-func startClient(path string, args []string, password string) (*clientRun, error) {
+// UDP port it listens on and the tunnel IP, and for refusal (when not empty). The VK token goes in as the first line on
+// its stdin, through a pipe — never in an argument; the pipe stays open for STOP (stop).
+func startClient(path string, args []string, password string, tok vkToken, refusal string) (*clientRun, error) {
 	logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	job, err := killOnClose()
 	if err != nil {
-		return nil, fmt.Errorf("job object: %v", err)
+		return nil, fmt.Errorf("Объект задания: %v", err)
 	}
 	cmd := exec.Command(path, args...)
 	cmd.Env = append(os.Environ(), "CSQTT_PASSWORD="+password)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("could not start %s: %v", filepath.Base(path), err)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("Не удалось запустить %s: %v", filepath.Base(path), err)
+	}
+	go io.WriteString(stdin, tok.bootLine())
 	if h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid)); err == nil {
 		windows.AssignProcessToJobObject(job, h)
 		windows.CloseHandle(h)
 	}
-	cl := &clientRun{found: make(chan [3]string, 1), exited: make(chan struct{}), proc: cmd.Process}
+	cl := &clientRun{found: make(chan [3]string, 1), exited: make(chan struct{}), refused: make(chan struct{}, 1), denied: make(chan struct{}, 1), proc: cmd.Process,
+		stdin: stdin}
 	go func() {
-		err := cmd.Wait()
-		fmt.Fprintf(pw, "client exited %v\n", err)
+		cmd.Wait()
+		fmt.Fprintf(pw, "клиент завершился, код %d\n", cmd.ProcessState.ExitCode())
 		pw.Close()
 		close(cl.exited)
 	}()
@@ -657,7 +1044,7 @@ func startClient(path string, args []string, password string) (*clientRun, error
 		var cport string
 		sc := bufio.NewScanner(pr)
 		sc.Buffer(make([]byte, 1<<16), 1<<20)
-		sent := false
+		sent, deniedSent := false, false
 		for sc.Scan() {
 			l := sc.Text()
 			logf.WriteString(l + "\n")
@@ -667,6 +1054,13 @@ func startClient(path string, args []string, password string) (*clientRun, error
 			if m := reTIP.FindStringSubmatch(l); m != nil && !sent && cport != "" {
 				cl.found <- [3]string{cport, m[1], m[2]}
 				sent = true
+			}
+			if refusal != "" && strings.Contains(l, refusal) {
+				refusal = ""
+				cl.refused <- struct{}{}
+			} else if strings.Contains(l, "FATAL_AUTH") && !deniedSent { // the switch, if it comes, resets the daemon's timer
+				deniedSent = true
+				cl.denied <- struct{}{}
 			}
 		}
 	}()

@@ -1,0 +1,128 @@
+diff --git a/rust-client/auth.rs b/rust-client/auth.rs
+index 6cefd76..837c703 100644
+--- a/rust-client/auth.rs
++++ b/rust-client/auth.rs
+@@ -556,7 +556,8 @@ fn build_browser_client(
+         .timeout(Duration::from_secs(20))
+         .cookie_provider(cookie_jar)
+         .redirect(primp::redirect::Policy::limited(10))
+-        .dns_resolver(dns::global());
++        .dns_resolver(dns::global())
++        .local_address(crate::bind::ip());
+     if captcha_order {
+         let pseudo = PseudoOrder::builder()
+             .push(PseudoId::Method)
+diff --git a/rust-client/bind.rs b/rust-client/bind.rs
+new file mode 100644
+index 0000000..00a1feb
+--- /dev/null
++++ b/rust-client/bind.rs
+@@ -0,0 +1,29 @@
++//! csq-socks tun on Windows: `--bind-ip` binds every socket that has to leave by the physical network (VK, TURN,
++//! DNS, direct traffic) to that interface's IPv4 address. Under Windows' strong host model a socket bound to an
++//! address sends out the interface that owns it, past the tunnel's 0.0.0.0/1 + 128.0.0.0/1 routes. Unset, nothing
++//! changes. (2.0.0 has UDP TURN only: no TCP connect here, unlike 2.1.9's.)
++use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++use std::sync::OnceLock;
++
++static BIND_IP: OnceLock<Ipv4Addr> = OnceLock::new();
++
++pub fn set(ip: Ipv4Addr) {
++    let _ = BIND_IP.set(ip);
++}
++
++pub fn ip() -> Option<IpAddr> {
++    BIND_IP.get().map(|ip| IpAddr::V4(*ip))
++}
++
++/// The local address for a socket towards `peer`: the bound IPv4 for an IPv4 peer, otherwise any address.
++pub fn local_for(peer: &SocketAddr) -> SocketAddr {
++    match (peer, BIND_IP.get()) {
++        (SocketAddr::V4(_), Some(ip)) => SocketAddr::from((*ip, 0)),
++        (SocketAddr::V4(_), None) => SocketAddr::from(([0, 0, 0, 0], 0)),
++        (SocketAddr::V6(_), _) => SocketAddr::from(([0u16; 8], 0)),
++    }
++}
++
++pub fn local_v4() -> SocketAddr {
++    SocketAddr::from((BIND_IP.get().copied().unwrap_or(Ipv4Addr::UNSPECIFIED), 0))
++}
+diff --git a/rust-client/dns.rs b/rust-client/dns.rs
+index 90ecf1d..53027ba 100644
+--- a/rust-client/dns.rs
++++ b/rust-client/dns.rs
+@@ -123,7 +123,7 @@ async fn query_dns_server(
+     query: Vec<u8>,
+     query_id: u16,
+ ) -> Result<Vec<IpAddr>> {
+-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
++    let socket = UdpSocket::bind(crate::bind::local_v4())
+         .await
+         .context("создание UDP-сокета DNS")?;
+     socket
+diff --git a/rust-client/main.rs b/rust-client/main.rs
+index ea309ce..6c955db 100644
+--- a/rust-client/main.rs
++++ b/rust-client/main.rs
+@@ -4,6 +4,7 @@
+ #![allow(linker_messages)]
+ 
+ mod auth;
++mod bind;
+ mod captcha;
+ mod captcha_slider;
+ mod dispatcher;
+@@ -100,6 +101,8 @@ struct Arguments {
+     salt: String,
+     #[arg(long, default_value = "")]
+     tun_uds: String,
++    #[arg(long = "bind-ip", default_value = "")]
++    bind_ip: String,
+     #[arg(long, default_value_t = false)]
+     validate_vk_hashes: bool,
+ }
+@@ -127,6 +130,15 @@ async fn main() {
+ 
+ async fn run() -> Result<()> {
+     let arguments = Arguments::parse_from(normalized_arguments());
++    if !arguments.bind_ip.is_empty() {
++        match arguments.bind_ip.parse() {
++            Ok(ip) => crate::bind::set(ip),
++            Err(_) => {
++                eprintln!("--bind-ip: not an IPv4 address: {}", arguments.bind_ip);
++                std::process::exit(2);
++            }
++        }
++    }
+     if arguments.validate_vk_hashes {
+         return run_vk_hash_validation(&arguments).await;
+     }
+diff --git a/rust-client/turn.rs b/rust-client/turn.rs
+index abbe40e..b5aada6 100644
+--- a/rust-client/turn.rs
++++ b/rust-client/turn.rs
+@@ -226,11 +226,7 @@ impl TurnAllocation {
+             bail!("TURN password превышает 512 байт");
+         }
+         let server = dns::resolve_socket(turn_address).await?;
+-        let bind = if server.is_ipv4() {
+-            SocketAddr::from(([0, 0, 0, 0], 0))
+-        } else {
+-            SocketAddr::from(([0u16; 8], 0))
+-        };
++        let bind = crate::bind::local_for(&server);
+         let socket = Arc::new(UdpSocket::bind(bind).await.context("TURN UDP bind")?);
+         configure_udp_socket_buffers(&socket);
+         socket
+diff --git a/rust-client/vk_js_calls.rs b/rust-client/vk_js_calls.rs
+index 38874de..51400a0 100644
+--- a/rust-client/vk_js_calls.rs
++++ b/rust-client/vk_js_calls.rs
+@@ -75,6 +75,7 @@ pub async fn start(
+         .connect_timeout(Duration::from_secs(8))
+         .redirect(primp::redirect::Policy::limited(5))
+         .dns_resolver(crate::dns::global())
++        .local_address(crate::bind::ip())
+         .build()
+         .context("инициализация браузерного HTTP-клиента")?;
+     let access_token = bootstrap.token;

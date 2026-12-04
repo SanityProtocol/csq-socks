@@ -18,11 +18,12 @@ import (
 )
 
 var (
-	exeDir, dataDir         string
-	cfgPath, optPath        string
-	run, logPath            string
-	portable                bool // the files are next to the exe
-	legacyRun, legacyConfig string
+	exeDir, dataDir          string
+	cfgPath, optPath, vkPath string
+	devPath                  string
+	run, logPath             string
+	portable                 bool // the files are next to the exe
+	legacyRun, legacyConfig  string
 )
 
 func setPaths() {
@@ -37,6 +38,8 @@ func setPaths() {
 	run = dataDir
 	cfgPath = filepath.Join(dataDir, "conn.json")
 	optPath = filepath.Join(dataDir, "settings.json")
+	vkPath = filepath.Join(dataDir, "vk.json")
+	devPath = filepath.Join(dataDir, "device")
 	logPath = filepath.Join(dataDir, "client.log")
 	legacyConfig = filepath.Join(os.Getenv("APPDATA"), "csq-socks")
 	if legacyRun = filepath.Join(os.Getenv("LOCALAPPDATA"), "csq-socks"); legacyRun == dataDir {
@@ -67,7 +70,7 @@ func ensureData() error {
 		return nil
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return fmt.Errorf("csq-socks keeps its files in %s and cannot create it (%v) — unpack it into a folder you can write", dataDir, err)
+		return fmt.Errorf("csq-socks хранит файлы в %s и не может создать эту папку (%v): распакуйте csq-socks в папку, куда у вас есть запись.", dataDir, err)
 	}
 	if portable && ownFolder(exeDir) {
 		protect(exeDir)
@@ -84,7 +87,7 @@ func ownFolder(dir string) bool {
 	if err != nil {
 		return false
 	}
-	ours := map[string]bool{"csq-socks.exe": true, "client-2.5.3.exe": true, "client-2.1.9.exe": true, "wintun.dll": true,
+	ours := map[string]bool{"csq-socks.exe": true, "client-2.5.3.exe": true, "client-2.1.9.exe": true, "client-2.0.0.exe": true, "wintun.dll": true,
 		"README.md": true, "README.en.md": true, "LICENSE": true, "LICENSE-csqtt": true, "LICENSE-wintun.txt": true,
 		"NOTICE": true, "VERSION": true, "CLIENTS.sha256": true, "SHA256SUMS": true, "source": true, "data": true,
 		"client-2.5.2.exe": true} // 1.0.1's, left when this one is unpacked over it

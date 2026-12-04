@@ -1,12 +1,12 @@
 #!/bin/bash
 # Build the release archives: dist/csq-socks.tar.gz (Linux) and dist/csq-socks-windows.zip, this repository's files
-# plus what is not in git — client-2.1.9, client-2.5.3, client-2.1.9.exe, client-2.5.3.exe and wintun.dll next to this
+# plus what is not in git — client-2.0.0, client-2.1.9, client-2.5.3, their .exe and wintun.dll next to this
 # script, matching CLIENTS.sha256 — and windows/csq-socks.exe, built here (Go in docker).
 set -eu
 cd "$(dirname "$0")"
 sha256sum -c --quiet CLIENTS.sha256 || { echo "the client binaries are missing or do not match CLIENTS.sha256"; exit 1; }
-files=(csq-socks install.sh link.py socks5.py tunfd.py client-2.5.3 client-2.1.9 README.md README.en.md LICENSE LICENSE-csqtt NOTICE
-       VERSION CLIENTS.sha256 source/client-2.5.3.patch)
+files=(csq-socks install.sh link.py socks5.py tunfd.py help.txt client-2.5.3 client-2.1.9 client-2.0.0 README.md README.en.md LICENSE LICENSE-csqtt
+       NOTICE VERSION CLIENTS.sha256 source/client-2.5.3.patch source/client-2.0.0.patch)
 rm -rf dist; mkdir -p dist/csq-socks/source
 for f in "${files[@]}"; do cp -p "$f" "dist/csq-socks/$f"; done
 (cd dist/csq-socks && sha256sum "${files[@]}" > SHA256SUMS)
@@ -36,9 +36,9 @@ docker run --rm -v "$PWD/windows:/w" -v "$PWD/source/gvisor-tcp-undo.patch:/gvis
       done
     } > LICENSE-csq-socks-exe.txt'
 grep -q "const version = \"$(cat VERSION)\"" windows/main.go || { echo "windows/main.go's version is not $(cat VERSION)"; exit 1; }
-win=(windows/csq-socks.exe windows/LICENSE-csq-socks-exe.txt client-2.5.3.exe client-2.1.9.exe wintun.dll README.md README.en.md LICENSE LICENSE-csqtt LICENSE-wintun.txt
-     NOTICE VERSION CLIENTS.sha256 source/client-2.5.3.patch source/client-2.5.3-windows-bind-ip.patch
-     source/client-2.1.9-windows-bind-ip.patch source/gvisor-tcp-undo.patch)
+win=(windows/csq-socks.exe windows/LICENSE-csq-socks-exe.txt client-2.5.3.exe client-2.1.9.exe client-2.0.0.exe wintun.dll README.md README.en.md
+     LICENSE LICENSE-csqtt LICENSE-wintun.txt NOTICE VERSION CLIENTS.sha256 source/client-2.5.3.patch source/client-2.5.3-windows-bind-ip.patch
+     source/client-2.1.9-windows-bind-ip.patch source/client-2.0.0.patch source/client-2.0.0-windows-bind-ip.patch source/gvisor-tcp-undo.patch)
 mkdir -p dist/csq-socks-windows/source
 for f in "${win[@]}"; do cp -p "$f" "dist/csq-socks-windows/${f#windows/}"; done
 (cd dist/csq-socks-windows && sha256sum $(printf '%s\n' "${win[@]}" | sed 's|^windows/||') > SHA256SUMS)

@@ -1,8 +1,9 @@
 package main
 
-// csqtt link → connection JSON, the same file link.py writes on Linux.
+// csqtt link → connection JSON, and a pasted VK token → vk.json: the same files link.py writes on Linux.
 // Two link forms (swg-panel turn-artifacts.js csqttArtifact, the 2.5 server's encrypt_csqtt_link):
-//   2.1: csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B)
+//   2.0/2.1: csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B) — the same
+//            form from a 2.0 and a 2.1 server: parsed as "2.1", and the daemon finds a 2.0 server by its refusal
 //   2.5: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1 query
 
 import (
@@ -10,6 +11,7 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -22,25 +24,42 @@ import (
 
 const seed = "csqtt-chiper-key" // sic — the csqtt authors' spelling
 
+// a link's VK hashes are not kept: the client makes its own VK call on the user's account (1.0.x's "hashes" field,
+// still in an older conn.json, is ignored)
 type conn struct {
-	Line     string   `json:"line"`
-	Host     string   `json:"host"`
-	Port     string   `json:"port"`
-	Password string   `json:"password"`
-	Hashes   []string `json:"hashes"`
+	Line     string `json:"line"`
+	Host     string `json:"host"`
+	Port     string `json:"port"`
+	Password string `json:"password"`
+}
+
+// lineName: what the link's form says — sealed: a 2.5 or a 2.6 server; readable: a 2.0 or a 2.1 server
+func (c conn) lineName() string {
+	if c.Line == "2.5" {
+		return "2.5/2.6"
+	}
+	return "2.0/2.1"
+}
+
+// shown: the server version the client is started for (a readable link: 2.1, or 2.0 once a 2.0 server refused 2.1)
+func (c conn) shown() string {
+	if c.Line == "2.5" {
+		return "2.5/2.6"
+	}
+	return c.Line
 }
 
 func unseal(blob string) (string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(blob, "="))
 	if err != nil || len(raw) < 12+16 {
-		return "", errors.New("not a csqtt link: the sealed payload is not base64url")
+		return "", errors.New("Это не ссылка csqtt: её не удаётся расшифровать.")
 	}
 	key := sha256.Sum256([]byte(seed))
 	block, _ := aes.NewCipher(key[:])
 	gcm, _ := cipher.NewGCM(block)
 	plain, err := gcm.Open(nil, raw[:12], raw[12:], nil)
 	if err != nil {
-		return "", errors.New("not a csqtt link: the sealed payload does not decrypt")
+		return "", errors.New("Это не ссылка csqtt: её не удаётся расшифровать.")
 	}
 	return string(plain), nil
 }
@@ -53,7 +72,7 @@ func parseLink(link string) (conn, error) {
 		return r
 	}, link)
 	if !strings.HasPrefix(link, "csqtt://") {
-		return conn{}, errors.New("expected a csqtt:// link")
+		return conn{}, errors.New("Это не ссылка csqtt:// — такая ссылка начинается с csqtt://")
 	}
 	body, line := strings.TrimPrefix(link, "csqtt://"), "2.1"
 	if !strings.HasPrefix(body, "connect?") {
@@ -77,23 +96,18 @@ func parseLink(link string) (conn, error) {
 		}
 		return s
 	}
-	c := conn{Line: line, Host: strings.Trim(unq(q["host"]), "[]"), Port: q["peer"], Password: unq(q["password"]), Hashes: []string{}}
-	for _, h := range strings.Split(q["hashes"], "+") {
-		if h != "" {
-			c.Hashes = append(c.Hashes, unq(h))
-		}
-	}
+	c := conn{Line: line, Host: strings.Trim(unq(q["host"]), "[]"), Port: q["peer"], Password: unq(q["password"])}
 	if _, err := strconv.Atoi(c.Port); c.Host == "" || err != nil {
-		return conn{}, errors.New("the link has no host or port")
+		return conn{}, errors.New("В ссылке нет адреса или порта сервера.")
 	}
 	if c.Password == "" {
-		return conn{}, errors.New("the link has no password")
+		return conn{}, errors.New("В ссылке нет пароля.")
 	}
 	if !reachable(c.Host) {
-		return conn{}, fmt.Errorf("the link's server address %s is a private address (the server's own network or a tunnel), "+
-			"which VK's relays cannot reach — copy the link from the server's panel opened by its public address", c.Host)
+		return conn{}, fmt.Errorf("Адрес сервера в ссылке, %s, внутренний (сеть сервера или туннель): ретрансляторы VK до него "+
+			"не дойдут. Возьмите ссылку в панели сервера, открытой по его внешнему адресу.", c.Host)
 	}
-	return c, nil // no hashes (a link with a VK token, or one a participant adds their own to): set says to add them
+	return c, nil
 }
 
 func reachable(host string) bool {
@@ -107,42 +121,62 @@ func reachable(host string) bool {
 	return !(ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate())
 }
 
-// csq-socks set -hash: VK call hashes to add, space or comma separated; a …/call/join/<hash> link gives its hash
-var reHash = regexp.MustCompile(`^[A-Za-z0-9_+=.-]{10,}$`)
-
-func parseHashes(vals []string) ([]string, error) {
-	var out []string
-	for _, v := range vals {
-		for _, h := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
-			if i := strings.Index(h, "/call/join/"); i >= 0 {
-				h = h[i+len("/call/join/"):]
-				h = strings.TrimRight(strings.SplitN(strings.SplitN(h, "?", 2)[0], "#", 2)[0], "/")
-			}
-			if !reHash.MatchString(h) {
-				return nil, fmt.Errorf("-hash: %q is not a VK call hash (or a …/call/join/<hash> link)", h)
-			}
-			out = append(out, h)
-		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("-hash needs a VK call hash")
-	}
-	return out, nil
+// A VK token pasted by hand, as the csqtt app takes one (VkTokenParse): a vk1.a.… token, or the whole address the VK
+// sign-in ends on (https://oauth.vk.ru/blank.html#access_token=…&expires_in=0&user_id=…). The client takes the token
+// once at its start and never renews it, so a token that expires (expires_in > 0) is refused.
+type vkToken struct {
+	Token  string `json:"token"`
+	UserID string `json:"user_id"`
 }
 
-// addHashes: the new ones, in order, none twice; how many were new
-func (c *conn) addHashes(hs []string) int {
-	have := map[string]bool{}
-	for _, h := range c.Hashes {
-		have[h] = true
+var reToken = regexp.MustCompile(`^vk1\.a\.[A-Za-z0-9_.-]{20,}$`)
+
+func parseToken(text string) (vkToken, error) {
+	t := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, text)
+	if reToken.MatchString(t) {
+		return vkToken{Token: t}, nil
 	}
-	n := 0
-	for _, h := range hs {
-		if !have[h] {
-			have[h] = true
-			c.Hashes = append(c.Hashes, h)
-			n++
+	q := map[string]string{}
+	if _, frag, ok := strings.Cut(t, "#"); ok {
+		for _, kv := range strings.Split(frag, "&") {
+			k, v, _ := strings.Cut(kv, "=")
+			if u, err := url.PathUnescape(v); err == nil {
+				v = u
+			}
+			q[k] = v
 		}
 	}
-	return n
+	if !reToken.MatchString(q["access_token"]) {
+		return vkToken{}, errors.New("Это не адрес входа VK. Скопируйте весь адрес из адресной строки: он начинается с " +
+			"https://oauth.vk.ru/blank.html#access_token=")
+	}
+	if n, err := strconv.ParseInt(q["expires_in"], 10, 64); err == nil && n > 0 {
+		return vkToken{}, fmt.Errorf("У этого входа есть срок (expires_in=%d), а нужен бессрочный: войдите через адрес из "+
+			"шага 1 — он даёт бессрочный, его адрес заканчивается на expires_in=0.", n)
+	}
+	id := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, q["user_id"])
+	return vkToken{Token: q["access_token"], UserID: id}, nil
+}
+
+// bootLine: the first line the client reads on its stdin for its own VK call (--vk-hash-mode auto_js)
+func (v vkToken) bootLine() string {
+	b, _ := json.Marshal(map[string]string{"token": v.Token})
+	return "VK_JS_BOOTSTRAP:" + base64.StdEncoding.EncodeToString(b) + "\n"
+}
+
+func (v vkToken) account() string {
+	if v.UserID == "" {
+		return "без номера (вставлен только токен)"
+	}
+	return v.UserID
 }
