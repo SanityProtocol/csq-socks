@@ -32,5 +32,8 @@ LICENSE-csq-socks-exe.txt (in the Windows archive) carries the licences of every
 Go (BSD-3-Clause, with its patent grant), gVisor and google/btree (Apache License 2.0), wireguard-go, wireguard-windows
 and the wintun Go package (MIT), golang.org/x/net, x/sys and x/time (BSD-3-Clause).
 
+csqs-socks (in the Linux archive, the SOCKS server of `csq-socks up`) is built with Go and its standard library only:
+LICENSE-csqs-socks.txt carries Go's licence (BSD-3-Clause, with its patent grant).
+
 windows/firewall is adapted from wireguard-windows (MIT, Copyright (C) 2019-2021 WireGuard LLC).
 Everything else in this repository is MIT-licensed (LICENSE).

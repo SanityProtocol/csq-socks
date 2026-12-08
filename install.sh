@@ -19,24 +19,27 @@ g=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
 [ -n "$g" ] && [ "$(printf '%s\n2.34\n' "$g" | sort -V | head -1)" = 2.34 ] \
   || { echo "csq-socks нужен glibc 2.34 или новее (Ubuntu 22.04+, Debian 12+), а здесь ${g:-его нет}."; exit 1; }
 (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || { echo "Файл не совпадает с SHA256SUMS: скачайте архив заново."; exit 1; }
-need(){ miss=""; for t in python3 ip ss setpriv curl useradd; do command -v $t >/dev/null || miss="$miss $t"; done
-  python3 -c 'import cryptography' 2>/dev/null || miss="$miss python3-cryptography"; }   # only a 2.5 (sealed) link needs it
+need(){ miss="" soft=""; for t in python3 ip ss setpriv curl useradd; do command -v $t >/dev/null || miss="$miss $t"; done
+  python3 -c 'import cryptography' 2>/dev/null || soft="$soft python3-cryptography"   # only a 2.5 (sealed) link needs it
+  command -v nft >/dev/null || soft="$soft nftables"; }                               # only tun needs it
 need
-if [ -n "$miss" ] && command -v apt-get >/dev/null; then
-  echo "Устанавливаю:$miss"
-  { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-cryptography iproute2 util-linux curl passwd; } >/dev/null 2>&1 || true
+if [ -n "$miss$soft" ] && command -v apt-get >/dev/null; then
+  echo "Устанавливаю:$miss$soft"
+  { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-cryptography iproute2 util-linux curl passwd nftables; } >/dev/null 2>&1 || true
   need
 fi
-case "$miss" in "" | " python3-cryptography") ;; *) echo "Не хватает:$miss. Установите python3 iproute2 util-linux curl и повторите."; exit 1;; esac
-[ -z "$miss" ] || echo "Нет python3-cryptography (pip или менеджер пакетов): читаемые ссылки (2.0/2.1) работают, нечитаемым (2.5/2.6) он нужен."
+[ -z "$miss" ] || { echo "Не хватает:$miss. Установите python3 iproute2 util-linux curl и повторите."; exit 1; }
+case $soft in *python3-cryptography*) echo "Нет python3-cryptography (pip или менеджер пакетов): читаемые ссылки (2.0/2.1) работают, нечитаемым (2.5/2.6) он нужен.";; esac
+case $soft in *nftables*) echo "Нет nftables: csq-socks up работает, а csq-socks tun он нужен.";; esac
 
 install -d -m 755 $DST $DST/source
-install -m 755 "$SRC"/install.sh "$SRC"/csq-socks "$SRC"/link.py "$SRC"/socks5.py "$SRC"/tunfd.py "$SRC"/client-2.5.3 "$SRC"/client-2.1.9 "$SRC"/client-2.0.0 $DST/
-install -m 644 "$SRC"/help.txt "$SRC"/README.md "$SRC"/README.en.md "$SRC"/LICENSE "$SRC"/LICENSE-csqtt "$SRC"/NOTICE "$SRC"/VERSION "$SRC"/CLIENTS.sha256 "$SRC"/SHA256SUMS $DST/
+install -m 755 "$SRC"/install.sh "$SRC"/csq-socks "$SRC"/link.py "$SRC"/tunfd.py "$SRC"/csqs-socks "$SRC"/client-2.5.3 "$SRC"/client-2.1.9 "$SRC"/client-2.0.0 $DST/
+install -m 644 "$SRC"/help.txt "$SRC"/README.md "$SRC"/README.en.md "$SRC"/LICENSE "$SRC"/LICENSE-csqtt "$SRC"/LICENSE-csqs-socks.txt "$SRC"/NOTICE "$SRC"/VERSION "$SRC"/CLIENTS.sha256 "$SRC"/SHA256SUMS $DST/
 install -m 644 "$SRC"/source/* $DST/source/
 for old in client-2.5.1 client-2.5.2; do   # the clients of 1.0 and 1.0.1, now client-2.5.3
   rm -f $DST/$old $DST/source/$old.patch /usr/local/lib/csq-socks/$old
 done
+rm -f $DST/socks5.py   # the Python SOCKS server of 1.1.2 and before, now csqs-socks
 ln -sf $DST/csq-socks /usr/local/bin/csq-socks
 echo "csq-socks $(cat "$SRC/VERSION") установлен в $DST."
 echo "Дальше: csq-socks up  — прокси SOCKS5 на 127.0.0.1:1089, или csq-socks tun — весь трафик через туннель."

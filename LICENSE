@@ -20,5 +20,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-This licence covers csq-socks, install.sh, release.sh, link.py, socks5.py and tunfd.py.
+This licence covers csq-socks, install.sh, release.sh, link.py, tunfd.py and the Go sources in linux/ and windows/,
+except windows/firewall (adapted from wireguard-windows, WireGuard LLC's, MIT: see NOTICE).
 The csqtt clients in the release archive are not covered by it: see NOTICE and LICENSE-csqtt.

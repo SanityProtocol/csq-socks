@@ -48,3 +48,4 @@ The csq-socks scripts are MIT (`LICENSE`). The three csqtt clients in the releas
 PolyForm Noncommercial License — non-commercial use only (`NOTICE`, `LICENSE-csqtt`). They are not in git:
 `release.sh` builds the archives from this repository plus the binaries, checked against `CLIENTS.sha256`. On Windows,
 `csq-socks.exe` contains Go, gVisor and wireguard-go among others: their licences are in `LICENSE-csq-socks-exe.txt`.
+On Linux the proxy `csqs-socks` is built with Go, whose licence is in `LICENSE-csqs-socks.txt`.

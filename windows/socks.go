@@ -1,7 +1,8 @@
 package main
 
-// Minimal SOCKS5 (no auth, CONNECT only), as socks5.py on Linux. Every outbound connect and every name lookup
-// (socks5h) goes through the userspace stack, so through the csqtt tunnel; nothing else on the machine does.
+// Minimal SOCKS5 (no auth, CONNECT only), for both platforms (on Linux, ../linux/main.go builds it into csqs-socks).
+// Every outbound connect and every name lookup (socks5h) goes through the csqtt tunnel, nothing else on the machine
+// does: on Windows through the userspace stack, on Linux through kernel sockets inside netns csqs.
 
 import (
 	"context"

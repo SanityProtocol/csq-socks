@@ -60,7 +60,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const version = "1.1.2"
+const version = "1.1.3"
 
 // helpText: the full guide, in Russian (csq-socks help)
 //

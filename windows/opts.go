@@ -52,30 +52,6 @@ func (o settings) String() string {
 	return fmt.Sprintf("-mtu %d · -dns %s · -port %d · -streams %d", e.MTU, e.DNS, e.Port, e.Streams)
 }
 
-// dotAddr: tls://IP[:PORT][#NAME] → "IP:PORT", the name to verify (the IP when none)
-func dotAddr(v string) (addr, name string, ok bool) {
-	a, name, _ := strings.Cut(strings.TrimPrefix(v, "tls://"), "#")
-	host, port := a, "853"
-	if strings.HasPrefix(a, "[") {
-		h, rest, _ := strings.Cut(a[1:], "]")
-		host = h
-		if p, found := strings.CutPrefix(rest, ":"); found {
-			port = p
-		}
-	} else if strings.Count(a, ":") == 1 {
-		host, port, _ = strings.Cut(a, ":")
-	}
-	ip, err := netip.ParseAddr(host)
-	n, perr := strconv.Atoi(port)
-	if err != nil || !ip.Is4() || perr != nil || n < 1 || n > 65535 {
-		return "", "", false
-	}
-	if name == "" {
-		name = ip.String()
-	}
-	return netip.AddrPortFrom(ip, uint16(n)).String(), name, true
-}
-
 func checkDNS(v string) (string, error) {
 	switch {
 	case v == "default":

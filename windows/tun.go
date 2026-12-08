@@ -6,8 +6,8 @@ package main
 // past the tunnel's routes — the uid rule of tun on Linux. The kill switch is Windows Filtering Platform filters
 // (firewall/): everything but the tunnel, the client's exe (from the csq-socks folder, and only run elevated), loopback,
 // DHCP and the LAN is blocked, and the filters
-// stay until csq-socks down or a reboot, whatever happens to this process. -dns: an IP goes on the adapter; DoT/DoH
-// go through a forwarder on 127.0.0.1:53 here; with any DNS setting nothing else reaches a DNS server.
+// stay until csq-socks down or a reboot, whatever happens to this process. -dns: an IP, or by default the server's DNS,
+// goes on the adapter; DoT/DoH go through a forwarder on 127.0.0.1:53 here; nothing else reaches a DNS server.
 
 import (
 	"bytes"
@@ -183,7 +183,14 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 	var allowDNS, adapterDNS []netip.Addr
 	var dohHost string
 	switch {
-	case spec == "default": // the system's DNS, now through the tunnel (or the LAN)
+	case spec == "default": // the server's DNS, as in up, and the only one the filters let through: the system's is
+		// often the router's, which the LAN exemption reaches past the tunnel
+		for _, d := range serverDNS {
+			if a, err := netip.ParseAddr(strings.TrimSpace(d)); err == nil && a.Is4() {
+				allowDNS = append(allowDNS, a)
+			}
+		}
+		adapterDNS = allowDNS
 	case strings.HasPrefix(spec, "tls://") || strings.HasPrefix(spec, "https://"):
 		allowDNS, adapterDNS = []netip.Addr{loop}, []netip.Addr{loop}
 		if u, err := url.Parse(spec); err == nil && strings.HasPrefix(spec, "https://") {
@@ -245,7 +252,14 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 		}
 	}
 
-	st.Phase, st.TIP, st.DNS, st.Detail = "up", tip.String(), []string{spec}, ""
+	shown := []string{spec}
+	if spec == "default" && adapterDNS != nil {
+		shown = nil
+		for _, a := range adapterDNS {
+			shown = append(shown, a.String())
+		}
+	}
+	st.Phase, st.TIP, st.DNS, st.Detail = "up", tip.String(), shown, ""
 	st.Phys = ph.alias + " " + ph.ip.String()
 	writeState(*st)
 

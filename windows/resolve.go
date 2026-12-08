@@ -1,7 +1,8 @@
 package main
 
 // DoT / DoH (csq-socks set -dns tls://… or https://…), inside the tunnel like everything else: lookups for the proxy in
-// up, and in tun a forwarder on 127.0.0.1:53 that the tunnel adapter's DNS points at.
+// up (on Linux too: ../linux/main.go builds this file into csqs-socks), and on Windows in tun a forwarder on
+// 127.0.0.1:53 that the tunnel adapter's DNS points at.
 // One connection to the server, kept open and reused: a fresh TCP+TLS handshake through the tunnel per lookup took
 // 1–7 s and a quarter of them stalled. Queries take turns on it; one the server closed meanwhile is retried once.
 
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -228,4 +230,28 @@ func (r *resolver) serveDNS(pc net.PacketConn) {
 			}
 		}()
 	}
+}
+
+// dotAddr: tls://IP[:PORT][#NAME] → "IP:PORT", the name to verify (the IP when none)
+func dotAddr(v string) (addr, name string, ok bool) {
+	a, name, _ := strings.Cut(strings.TrimPrefix(v, "tls://"), "#")
+	host, port := a, "853"
+	if strings.HasPrefix(a, "[") {
+		h, rest, _ := strings.Cut(a[1:], "]")
+		host = h
+		if p, found := strings.CutPrefix(rest, ":"); found {
+			port = p
+		}
+	} else if strings.Count(a, ":") == 1 {
+		host, port, _ = strings.Cut(a, ":")
+	}
+	ip, err := netip.ParseAddr(host)
+	n, perr := strconv.Atoi(port)
+	if err != nil || !ip.Is4() || perr != nil || n < 1 || n > 65535 {
+		return "", "", false
+	}
+	if name == "" {
+		name = ip.String()
+	}
+	return netip.AddrPortFrom(ip, uint16(n)).String(), name, true
 }

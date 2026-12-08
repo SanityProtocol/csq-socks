@@ -48,4 +48,4 @@ csq-socks help      # полная справка
 распространяются под PolyForm Noncommercial License — только для некоммерческого использования (`NOTICE`,
 `LICENSE-csqtt`). В git их нет: `release.sh` собирает архивы из этого репозитория и бинарных файлов, сверяя их
 с `CLIENTS.sha256`. На Windows в `csq-socks.exe` собраны, среди прочего, Go, gVisor и wireguard-go: их лицензии — в
-`LICENSE-csq-socks-exe.txt`.
+`LICENSE-csq-socks-exe.txt`. В Linux прокси `csqs-socks` собран на Go, его лицензия — в `LICENSE-csqs-socks.txt`.

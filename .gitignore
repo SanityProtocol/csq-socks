@@ -11,3 +11,5 @@
 __pycache__/
 /windows/vendor/
 /windows/LICENSE-csq-socks-exe.txt
+/linux/csqs-socks
+/linux/LICENSE-csqs-socks.txt
