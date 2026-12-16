@@ -2,11 +2,13 @@
 /client-2.0.0
 /client-2.1.9
 /client-2.5.3
+/client-2.6.0
 /dist/
 /windows/csq-socks.exe
 /client-2.0.0.exe
 /client-2.1.9.exe
 /client-2.5.3.exe
+/client-2.6.0.exe
 /wintun.dll
 __pycache__/
 /windows/vendor/

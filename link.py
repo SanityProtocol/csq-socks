@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # csqtt link → connection JSON for csq-socks.
-#   link.py parse      — read a csqtt:// link on stdin, print {line, host, port, password} (the link's VK hashes are
-#                        not kept: the client makes its own VK call on the user's account)
+#   link.py parse      — read a csqtt:// link on stdin, print {line, host, port, password[, calls]} (the link's VK
+#                        hashes, VK Teams and Dion links are not kept: the client makes its own call; calls = "server"
+#                        when a 2.6 server hands out its own VK calls, «С сервера»)
 #   link.py get FIELD  — read a JSON file on stdin (the connection, or vk.json), print one field
 #   link.py opts FLAG… — read the settings JSON on stdin (may be empty), apply `csq-socks set` flags, print the result
 #   link.py opt NAME   — read the settings JSON on stdin, print that setting (its default when unset); `opt all` = one line
@@ -12,7 +13,8 @@
 #   2.0/2.1: csqtt://PASSWORD@HOST:PORT, or
 #            csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B) — the same
 #            form from a 2.0 and a 2.1 server: parse says "2.1", and csq-socks up finds a 2.0 server by its refusal
-#   2.5/2.6: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1 query
+#   2.5/2.6: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1 query;
+#            a 2.6 server's adds calls=hashes|server, teams=, dion=, prov=, name= (csqtt rust-server make_client_link)
 import base64, hashlib, ipaddress, json, re, sys
 from urllib.parse import unquote, urlsplit
 
@@ -56,6 +58,8 @@ def parse(link):
             q[k] = v
         c = {"line": line, "host": unquote(q.get("host", "")).strip("[]"), "port": q.get("peer", ""),
              "password": unquote(q.get("password", ""))}
+        if line == "2.5" and q.get("calls") == "server":
+            c["calls"] = "server"
     if not c["host"] or not c["port"].isdigit():
         sys.exit("В ссылке нет адреса или порта сервера.")
     if not c["password"]:

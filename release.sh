@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the release archives: dist/csq-socks.tar.gz (Linux) and dist/csq-socks-windows.zip, this repository's files
-# plus what is not in git — client-2.0.0, client-2.1.9, client-2.5.3, their .exe and wintun.dll next to this
+# plus what is not in git — client-2.0.0, client-2.1.9, client-2.6.0, their .exe and wintun.dll next to this
 # script, matching CLIENTS.sha256 — and windows/csq-socks.exe and linux/csqs-socks, built here (Go in docker).
 set -eu
 cd "$(dirname "$0")"
@@ -41,14 +41,17 @@ docker run --rm -v "$PWD/windows:/w" -v "$PWD/linux:/l" -v "$PWD/source/gvisor-t
       cat "$g/LICENSE"; echo; cat "$g/PATENTS"
     } > /l/LICENSE-csqs-socks.txt'
 grep -q "const version = \"$(cat VERSION)\"" windows/main.go || { echo "windows/main.go's version is not $(cat VERSION)"; exit 1; }
-files=(csq-socks install.sh link.py tunfd.py linux/csqs-socks linux/LICENSE-csqs-socks.txt help.txt client-2.5.3 client-2.1.9 client-2.0.0
-       README.md README.en.md LICENSE LICENSE-csqtt NOTICE VERSION CLIENTS.sha256 source/client-2.5.3.patch source/client-2.0.0.patch)
+# LICENSE-clients.txt (./clients-licences.sh) must list the client NOTICE names: the same rust-client tree
+t=$(grep -o 'rust-client (tree [0-9a-f]*' NOTICE | grep -o '[0-9a-f]*$') || { echo "NOTICE names no rust-client tree"; exit 1; }
+grep -q "rust-client tree $t" LICENSE-clients.txt 2>/dev/null || { echo "LICENSE-clients.txt is missing or not made from rust-client tree $t (NOTICE): run ./clients-licences.sh"; exit 1; }
+files=(csq-socks install.sh link.py tunfd.py linux/csqs-socks linux/LICENSE-csqs-socks.txt help.txt client-2.6.0 client-2.1.9 client-2.0.0
+       README.md README.en.md LICENSE LICENSE-csqtt LICENSE-clients.txt NOTICE VERSION CLIENTS.sha256 source/client-2.0.0.patch)
 rm -rf dist; mkdir -p dist/csq-socks/source
 for f in "${files[@]}"; do cp -p "$f" "dist/csq-socks/${f#linux/}"; done
 (cd dist/csq-socks && sha256sum $(printf '%s\n' "${files[@]}" | sed 's|^linux/||') > SHA256SUMS)
 tar czf dist/csq-socks.tar.gz -C dist --owner=0 --group=0 --sort=name csq-socks
-win=(windows/csq-socks.exe windows/LICENSE-csq-socks-exe.txt client-2.5.3.exe client-2.1.9.exe client-2.0.0.exe wintun.dll README.md README.en.md
-     LICENSE LICENSE-csqtt LICENSE-wintun.txt NOTICE VERSION CLIENTS.sha256 source/client-2.5.3.patch source/client-2.5.3-windows-bind-ip.patch
+win=(windows/csq-socks.exe windows/LICENSE-csq-socks-exe.txt client-2.6.0.exe client-2.1.9.exe client-2.0.0.exe wintun.dll README.md README.en.md
+     LICENSE LICENSE-csqtt LICENSE-clients.txt LICENSE-wintun.txt NOTICE VERSION CLIENTS.sha256 source/client-2.6.0-windows-bind-ip.patch
      source/client-2.1.9-windows-bind-ip.patch source/client-2.0.0.patch source/client-2.0.0-windows-bind-ip.patch source/gvisor-tcp-undo.patch)
 mkdir -p dist/csq-socks-windows/source
 for f in "${win[@]}"; do cp -p "$f" "dist/csq-socks-windows/${f#windows/}"; done

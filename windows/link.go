@@ -4,7 +4,8 @@ package main
 // Two link forms (swg-panel turn-artifacts.js csqttArtifact, the 2.5 server's encrypt_csqtt_link):
 //   2.0/2.1: csqtt://connect?v=2&host=&peer=&password=&hashes=a+b   ('+' joins hashes, a literal '+' is %2B) — the same
 //            form from a 2.0 and a 2.1 server: parsed as "2.1", and the daemon finds a 2.0 server by its refusal
-//   2.5: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1 query
+//   2.5/2.6: csqtt://<base64url(iv12 ‖ AES-256-GCM(payload) ‖ tag)>, key SHA-256("csqtt-chiper-key"), payload = the 2.1
+//            query; a 2.6 server's adds calls=hashes|server, teams=, dion=, prov=, name= (csqtt rust-server make_client_link)
 
 import (
 	"crypto/aes"
@@ -24,13 +25,28 @@ import (
 
 const seed = "csqtt-chiper-key" // sic — the csqtt authors' spelling
 
-// a link's VK hashes are not kept: the client makes its own VK call on the user's account (1.0.x's "hashes" field,
-// still in an older conn.json, is ignored)
+// a link's VK hashes, VK Teams and Dion links are not kept: the client makes its own call (1.0.x's "hashes" field, still
+// in an older conn.json, is ignored). Calls: "server" when a 2.6 server hands out its own VK calls («С сервера»).
 type conn struct {
 	Line     string `json:"line"`
 	Host     string `json:"host"`
 	Port     string `json:"port"`
 	Password string `json:"password"`
+	Calls    string `json:"calls,omitempty"`
+}
+
+// firstWay: how a run gets its VK calls, as the 2.6 app's — "server": the link's 2.6 server hands them out
+// («С сервера»), no sign-in; "own": the 2.6 core's own call under «Авто», first as a VK Teams guest (no account), the
+// saved VK sign-in only when VK refuses the guest; "account": a readable (2.0/2.1) link, the 2.1.9/2.0.0 core's own call
+// on the VK account
+func (c conn) firstWay() string {
+	switch {
+	case c.Line != "2.5":
+		return "account"
+	case c.Calls == "server":
+		return "server"
+	}
+	return "own"
 }
 
 // lineName: what the link's form says — sealed: a 2.5 or a 2.6 server; readable: a 2.0 or a 2.1 server
@@ -100,6 +116,9 @@ func parseLink(link string) (conn, error) {
 		return s
 	}
 	c := conn{Line: line, Host: strings.Trim(unq(q["host"]), "[]"), Port: q["peer"], Password: unq(q["password"])}
+	if line == "2.5" && q["calls"] == "server" {
+		c.Calls = "server"
+	}
 	return c, c.check()
 }
 
@@ -203,7 +222,8 @@ func parseToken(text string) (vkToken, error) {
 	return vkToken{Token: q["access_token"], UserID: id}, nil
 }
 
-// bootLine: the first line the client reads on its stdin for its own VK call (--vk-hash-mode auto_js)
+// bootLine: the first line the client reads on its stdin for its own VK call (--vk-hash-mode auto_js); an empty token
+// under «Авто» when no sign-in is saved (the guest needs none)
 func (v vkToken) bootLine() string {
 	b, _ := json.Marshal(map[string]string{"token": v.Token})
 	return "VK_JS_BOOTSTRAP:" + base64.StdEncoding.EncodeToString(b) + "\n"

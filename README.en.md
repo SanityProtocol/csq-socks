@@ -7,6 +7,9 @@ proxy** for the programs you choose, or a **tunnel for all traffic**.
 
 Linux x86_64, glibc 2.34+ (Ubuntu 22.04+, Debian 12+), root (sudo); or Windows 10/11 x64.
 
+A 2.5 or 2.6 server needs no sign-in: csq-socks makes its own call as a guest, or takes the server's calls when the server
+hands them out; a sign-in is asked for only when the guest is not let in. Details: `csq-socks help`.
+
 ## Linux
 
 Install and update (`csq-socks down` first when updating a connected one):
@@ -44,8 +47,9 @@ Remove: `.\csq-socks down`, then delete the folder.
 
 ## Licence
 
-The csq-socks scripts are MIT (`LICENSE`). The three csqtt clients in the release archives are amurcanov's, under the
-PolyForm Noncommercial License — non-commercial use only (`NOTICE`, `LICENSE-csqtt`). They are not in git:
+The csq-socks scripts are MIT (`LICENSE`). The three csqtt clients in the release archives are amurcanov's csqtt (client
+2.6.0 from SanityProtocol's fork, with its changes), under the PolyForm Noncommercial License — non-commercial use only
+(`NOTICE`, `LICENSE-csqtt`); the licences of what the clients are built with are in `LICENSE-clients.txt`. They are not in git:
 `release.sh` builds the archives from this repository plus the binaries, checked against `CLIENTS.sha256`. On Windows,
 `csq-socks.exe` contains Go, gVisor and wireguard-go among others: their licences are in `LICENSE-csq-socks-exe.txt`.
 On Linux the proxy `csqs-socks` is built with Go, whose licence is in `LICENSE-csqs-socks.txt`.

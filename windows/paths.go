@@ -67,6 +67,13 @@ func underSystemDir(dir string) bool {
 // password or replace csq-socks.exe, which tun runs elevated.
 func ensureData() error {
 	if _, err := os.Stat(dataDir); err == nil {
+		// a folder that 1.0.4–1.1.3 made its data in was never closed (ownFolder missed a file of their archive): closed
+		// now, as a fresh one is — but not from an elevated run: protect gives the folder to the token's user, and a
+		// standard user who elevates with an administrator's password would lose their own folder; their next command
+		// in a normal terminal closes it
+		if portable && !windows.GetCurrentProcessToken().IsElevated() && ownFolder(exeDir) && !protectedDir(exeDir) {
+			protect(exeDir)
+		}
 		return nil
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -87,16 +94,28 @@ func ownFolder(dir string) bool {
 	if err != nil {
 		return false
 	}
-	ours := map[string]bool{"csq-socks.exe": true, "client-2.5.3.exe": true, "client-2.1.9.exe": true, "client-2.0.0.exe": true, "wintun.dll": true,
+	// LICENSE-csq-socks-exe.txt: in the archive since 1.0.4, missing here until 1.2.0, so no folder counted as its own.
+	// client-2.5.2.exe and client-2.5.3.exe: 1.0.1's and 1.0.2–1.1.3's, left when this one is unpacked over them.
+	ours := map[string]bool{"csq-socks.exe": true, "client-2.6.0.exe": true, "client-2.1.9.exe": true, "client-2.0.0.exe": true, "wintun.dll": true,
 		"README.md": true, "README.en.md": true, "LICENSE": true, "LICENSE-csqtt": true, "LICENSE-wintun.txt": true,
-		"NOTICE": true, "VERSION": true, "CLIENTS.sha256": true, "SHA256SUMS": true, "source": true, "data": true,
-		"client-2.5.2.exe": true} // 1.0.1's, left when this one is unpacked over it
+		"LICENSE-csq-socks-exe.txt": true, "LICENSE-clients.txt": true, "NOTICE": true, "VERSION": true, "CLIENTS.sha256": true, "SHA256SUMS": true,
+		"source": true, "data": true, "client-2.5.2.exe": true, "client-2.5.3.exe": true}
 	for _, e := range ents {
 		if !ours[e.Name()] {
 			return false
 		}
 	}
 	return true
+}
+
+// protectedDir: whether dir's DACL takes nothing from its parent, as protect leaves it (unreadable: taken as closed)
+func protectedDir(dir string) bool {
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return true
+	}
+	ctl, _, err := sd.Control()
+	return err != nil || ctl&windows.SE_DACL_PROTECTED != 0
 }
 
 func protect(dir string) error {

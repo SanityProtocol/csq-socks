@@ -1,6 +1,11 @@
-The csq-socks release archives bundle three csqtt clients by amurcanov
-(csqtt is developed at https://github.com/Afteroid/csqttr):
+The csq-socks release archives bundle three csqtt clients. csqtt is amurcanov's (https://github.com/amurcanov/csqtt,
+also developed at https://github.com/Afteroid/csqttr):
 
+  client-2.6.0  the client core of SanityProtocol's csqtt 2.6.0 (https://github.com/SanityProtocol/csqtt, a fork of
+                amurcanov's csqtt), built unchanged from the fork's commit 987fd36 — its rust-client (tree abdfc29efe24),
+                shared and domains.txt. It sends the ICE checks a 2.6 server's scanner protection needs, and connects
+                to 2.5.x servers too. Its crate still calls itself 2.5.0 (the protocol line's number); the file is
+                named after the release. It replaces client-2.5.3 of csq-socks 1.0.2 to 1.1.3.
   client-2.0.0  amurcanov's 2.0.0 client (csqtt v2.0.0) with two changes, source/client-2.0.0.patch: the
                 DNS resolver of his 2.1.9 (rust-client/dns.rs, which asks Yandex DNS over its own socket
                 before the system's), so the client still resolves the names it needs when csq-socks tun
@@ -8,12 +13,7 @@ The csq-socks release archives bundle three csqtt clients by amurcanov
                 v2.0.0, decoded. v2.0.0 ships no Cargo.lock: it is built with 2.1.9's, as cargo resolves it
                 for 2.0.0 (source/client-2.0.0-Cargo.lock in the csq-socks repository).
   client-2.1.9  amurcanov's 2.1.9 client, unchanged.
-  client-2.5.3  the client of SanityProtocol's csqtt 2.5.3: Afteroid/csqttr main (commit 84187d6, which
-                carries our upload speed fix, Afteroid/csqttr#1) plus SanityProtocol's client changes,
-                source/client-2.5.3.patch: battery fixes for an idle tunnel, a downlink wake fix and
-                their review fixes (offered upstream as Afteroid/csqttr#5). 2.5.3 changed the app and
-                the server only; the client is the one of 2.5.2.
-  On Windows: client-2.0.0.exe, client-2.1.9.exe and client-2.5.3.exe, the same three sources built for
+  On Windows: client-2.0.0.exe, client-2.1.9.exe and client-2.6.0.exe, the same three sources built for
                 Windows plus one change each, source/client-<version>-windows-bind-ip.patch: --bind-ip,
                 which binds the client's own sockets to the physical network for csq-socks tun.
 
@@ -21,9 +21,18 @@ The Windows archive also bundles wintun.dll (Wintun 0.14.1, https://www.wintun.n
 prebuilt and signed driver, unmodified, under its own licence: LICENSE-wintun.txt.
 
 Required Notice: Copyright 2026 amurcanov.
+Required Notice: Commercial use of CSQTT requires a separate written license from the licensor.
+Required Notice: Redistributions and derivative works must retain attribution to the original CSQTT project and these notices.
+Changes made in SanityProtocol's fork (in client-2.6.0) and the patches here: Copyright 2026 SanityProtocol, under the
+same licence and notices.
 All three clients, and the patches as changes to them, are licensed under the PolyForm Noncommercial
 License 1.0.0 (LICENSE-csqtt): free to use and share for non-commercial purposes only.
 Their SHA-256 hashes are in CLIENTS.sha256.
+
+client-2.6.0 also contains third-party components under their own licences — primp and deedy5's forks of reqwest, hyper,
+h2 and rustls, netstack-smoltcp, a DPI split ported from Gooby, and the Rust crates and the Rust standard library it is
+built with — and the clients built with Zig carry its runtimes (Zig's compiler_rt, LLVM's libunwind and, on Windows, the
+mingw-w64 runtime). LICENSE-clients.txt lists them with their licences.
 
 csq-socks.exe includes gVisor's netstack (gvisor.dev/gvisor, Apache License 2.0, Copyright The gVisor Authors) with
 one change, source/gvisor-tcp-undo.patch: its TCP undoes the window cut of a recovery it finds spurious, so packets the

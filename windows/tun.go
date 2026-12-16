@@ -282,6 +282,13 @@ func tunRun(st *state, fail func(string) error, cl *clientRun, clientPath string
 			}
 			st.Phase, st.TIP, st.Detail = "up", tip.String(), ""
 			writeState(*st)
+		case <-cl.serverGone: // started again on another network, «С сервера» got no calls there: restart goes on as its own call
+			cl.stop()
+			if cl, err = restart(ph.ip); err != nil {
+				blocked("Не удалось снова запустить клиент: " + err.Error())
+				cl = &clientRun{}
+			}
+			exited = cl.exited
 		case <-exited:
 			blocked("Клиент завершился")
 			exited = nil // a nil channel: from here on, only a network change starts it again

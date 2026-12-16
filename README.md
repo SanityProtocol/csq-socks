@@ -7,6 +7,9 @@
 
 Linux x86_64, glibc 2.34+ (Ubuntu 22.04+, Debian 12+), права root (sudo); или Windows 10/11 x64.
 
+Для сервера 2.5 или 2.6 входить никуда не нужно: csq-socks сам создаёт звонок как гость или берёт звонки у сервера, если
+тот их раздаёт; вход нужен, только если гостя не пустили. Подробно — в `csq-socks help`.
+
 ## Linux
 
 Установка и обновление (перед обновлением — `csq-socks down`, если подключено):
@@ -44,8 +47,9 @@ csq-socks help      # полная справка
 
 ## Лицензия
 
-Скрипты csq-socks — под лицензией MIT (`LICENSE`). Три клиента csqtt в архивах релиза принадлежат amurcanov и
-распространяются под PolyForm Noncommercial License — только для некоммерческого использования (`NOTICE`,
-`LICENSE-csqtt`). В git их нет: `release.sh` собирает архивы из этого репозитория и бинарных файлов, сверяя их
+Скрипты csq-socks — под лицензией MIT (`LICENSE`). Три клиента csqtt в архивах релиза — csqtt amurcanov (клиент 2.6.0 —
+из форка SanityProtocol, с его изменениями) — распространяются под PolyForm Noncommercial License — только для
+некоммерческого использования (`NOTICE`, `LICENSE-csqtt`); лицензии того, из чего собраны клиенты, — в
+`LICENSE-clients.txt`. В git их нет: `release.sh` собирает архивы из этого репозитория и бинарных файлов, сверяя их
 с `CLIENTS.sha256`. На Windows в `csq-socks.exe` собраны, среди прочего, Go, gVisor и wireguard-go: их лицензии — в
 `LICENSE-csq-socks-exe.txt`. В Linux прокси `csqs-socks` собран на Go, его лицензия — в `LICENSE-csqs-socks.txt`.
