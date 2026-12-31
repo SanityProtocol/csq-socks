@@ -5,8 +5,10 @@
 // inside the tunnel too, over one kept connection; otherwise by the netns resolv.conf, which also resolves a DoH URL's
 // own host. It prints "serving" once it accepts: csq-socks waits for that line.
 //
-// release.sh builds it together with ../windows/socks.go and ../windows/resolve.go, one copy of the SOCKS server and
-// the DoT/DoH resolver for both platforms, as a static linux/amd64 binary: CGO_ENABLED=0, the standard library only.
+// With arguments it is something else: csq-socks' way to what a 2.6.1 server's owner decides, and that core's parent (client.go).
+//
+// release.sh builds it together with the files of ../app that both programs share — the SOCKS server, the DoT/DoH
+// resolver, the settings, the owner's (controls.go, notices.go) — as a static linux/amd64 binary: CGO_ENABLED=0, the standard library only.
 package main
 
 import (
@@ -17,7 +19,19 @@ import (
 	"strconv"
 )
 
+const (
+	router     = false // csq-socks on OpenWrt is a program of its own
+	thisDevice = "этот компьютер"
+)
+
 func main() {
+	if len(os.Args) > 1 {
+		if err := command(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "csqs-socks:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	fd, err := strconv.Atoi(os.Getenv("CSQS_FD"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "csqs-socks: no listening socket in CSQS_FD")

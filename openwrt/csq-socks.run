@@ -1,0 +1,5 @@
+#!/bin/sh
+# what procd runs, as /usr/libexec/csq-socks/csq-socks: its name is the log's (logread -e csq-socks). A reload that comes before the
+# program listens for one would end it
+trap "" HUP
+exec /usr/bin/csq-socks service

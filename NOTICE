@@ -1,11 +1,11 @@
 The csq-socks release archives bundle three csqtt clients. csqtt is amurcanov's (https://github.com/amurcanov/csqtt,
 also developed at https://github.com/Afteroid/csqttr):
 
-  client-2.6.0  the client core of SanityProtocol's csqtt 2.6.0 (https://github.com/SanityProtocol/csqtt, a fork of
-                amurcanov's csqtt), built unchanged from the fork's commit 987fd36 — its rust-client (tree abdfc29efe24),
+  client-2.6.1  the client core of SanityProtocol's csqtt 2.6.1 (https://github.com/SanityProtocol/csqtt, a fork of
+                amurcanov's csqtt), built unchanged from the fork's commit 2f2b855 — its rust-client (tree 9f99a0aa1744),
                 shared and domains.txt. It sends the ICE checks a 2.6 server's scanner protection needs, and connects
                 to 2.5.x servers too. Its crate still calls itself 2.5.0 (the protocol line's number); the file is
-                named after the release. It replaces client-2.5.3 of csq-socks 1.0.2 to 1.1.3.
+                named after the release. It replaces client-2.6.0 of csq-socks 1.2.0.
   client-2.0.0  amurcanov's 2.0.0 client (csqtt v2.0.0) with two changes, source/client-2.0.0.patch: the
                 DNS resolver of his 2.1.9 (rust-client/dns.rs, which asks Yandex DNS over its own socket
                 before the system's), so the client still resolves the names it needs when csq-socks tun
@@ -13,9 +13,14 @@ also developed at https://github.com/Afteroid/csqttr):
                 v2.0.0, decoded. v2.0.0 ships no Cargo.lock: it is built with 2.1.9's, as cargo resolves it
                 for 2.0.0 (source/client-2.0.0-Cargo.lock in the csq-socks repository).
   client-2.1.9  amurcanov's 2.1.9 client, unchanged.
-  On Windows: client-2.0.0.exe, client-2.1.9.exe and client-2.6.0.exe, the same three sources built for
+  On Windows: client-2.0.0.exe, client-2.1.9.exe and client-2.6.1.exe, the same three sources built for
                 Windows plus one change each, source/client-<version>-windows-bind-ip.patch: --bind-ip,
                 which binds the client's own sockets to the physical network for csq-socks tun.
+  On macOS: client-2.0.0, client-2.1.9 and client-2.6.1, the same three sources built for macOS (Apple silicon and
+                Intel) with source/client-<version>-macos.patch: --bind-if, which ties the client's own sockets to the
+                network interface for csq-socks tun, and what macOS has no counterpart of (abstract unix sockets) or
+                another name for (the clock that runs through sleep), and a full network queue does not end a stream. The 2.0.0 one goes on top of client-2.0.0.patch.
+  On OpenWrt routers: client-2.6.1 alone, the same source unchanged, built static with musl for x86-64, arm64 and ARMv7.
 
 The Windows archive also bundles wintun.dll (Wintun 0.14.1, https://www.wintun.net), WireGuard LLC's
 prebuilt and signed driver, unmodified, under its own licence: LICENSE-wintun.txt.
@@ -23,26 +28,32 @@ prebuilt and signed driver, unmodified, under its own licence: LICENSE-wintun.tx
 Required Notice: Copyright 2026 amurcanov.
 Required Notice: Commercial use of CSQTT requires a separate written license from the licensor.
 Required Notice: Redistributions and derivative works must retain attribution to the original CSQTT project and these notices.
-Changes made in SanityProtocol's fork (in client-2.6.0) and the patches here: Copyright 2026 SanityProtocol, under the
+Changes made in SanityProtocol's fork (in client-2.6.1) and the patches here: Copyright 2026 SanityProtocol, under the
 same licence and notices.
 All three clients, and the patches as changes to them, are licensed under the PolyForm Noncommercial
 License 1.0.0 (LICENSE-csqtt): free to use and share for non-commercial purposes only.
-Their SHA-256 hashes are in CLIENTS.sha256.
+Their SHA-256 hashes are in CLIENTS.sha256 (in the macOS archives, in SHA256SUMS).
 
-client-2.6.0 also contains third-party components under their own licences — primp and deedy5's forks of reqwest, hyper,
-h2 and rustls, netstack-smoltcp, a DPI split ported from Gooby, and the Rust crates and the Rust standard library it is
-built with — and the clients built with Zig carry its runtimes (Zig's compiler_rt, LLVM's libunwind and, on Windows, the
+client-2.6.1 also contains third-party components under their own licences — primp and deedy5's forks of reqwest, hyper,
+h2 and rustls, netstack-smoltcp, a changed copy of smoltcp, a DPI split ported from Gooby, and the Rust crates and the Rust
+standard library it is built with — and the clients built with Zig carry its runtimes (Zig's compiler_rt, LLVM's libunwind and, on Windows, the
 mingw-w64 runtime). LICENSE-clients.txt lists them with their licences.
 
-csq-socks.exe includes gVisor's netstack (gvisor.dev/gvisor, Apache License 2.0, Copyright The gVisor Authors) with
+csq-socks.exe and macOS' csq-socks include gVisor's netstack (gvisor.dev/gvisor, Apache License 2.0, Copyright The gVisor Authors) with
 one change, source/gvisor-tcp-undo.patch: its TCP undoes the window cut of a recovery it finds spurious, so packets the
 csqtt workers deliver out of order no longer hold the upload of `csq-socks up` near 3 Mbit/s.
 LICENSE-csq-socks-exe.txt (in the Windows archive) carries the licences of everything compiled into csq-socks.exe:
 Go (BSD-3-Clause, with its patent grant), gVisor and google/btree (Apache License 2.0), wireguard-go, wireguard-windows
-and the wintun Go package (MIT), golang.org/x/net, x/sys and x/time (BSD-3-Clause).
+and the wintun Go package (MIT), golang.org/x/net, x/sys and x/time (BSD-3-Clause). LICENSE-csq-socks.txt in the macOS
+archives is the same list for csq-socks there (it has no wireguard-windows and no wintun in it).
+
+lenguas made a macOS version before this one (https://github.com/lenguas/csq); none of their code is in it.
 
 csqs-socks (in the Linux archive, the SOCKS server of `csq-socks up`) is built with Go and its standard library only:
 LICENSE-csqs-socks.txt carries Go's licence (BSD-3-Clause, with its patent grant).
 
-windows/firewall is adapted from wireguard-windows (MIT, Copyright (C) 2019-2021 WireGuard LLC).
+csq-socks in the OpenWrt archives is built with Go and golang.org/x/sys (BSD-3-Clause). LICENSES.gz there carries these licences,
+musl's (MIT) and those of client-2.6.1's components.
+
+app/firewall is adapted from wireguard-windows (MIT, Copyright (C) 2019-2021 WireGuard LLC).
 Everything else in this repository is MIT-licensed (LICENSE).

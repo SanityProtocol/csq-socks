@@ -9,6 +9,7 @@ package main
 // 1.0.1 connection, and an elevated run removes the Program Files copy (a kill switch it left on stays on).
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -18,12 +19,8 @@ import (
 )
 
 var (
-	exeDir, dataDir          string
-	cfgPath, optPath, vkPath string
-	devPath                  string
-	run, logPath             string
-	portable                 bool // the files are next to the exe
-	legacyRun, legacyConfig  string
+	portable                bool // the files are next to the exe
+	legacyRun, legacyConfig string
 )
 
 func setPaths() {
@@ -35,12 +32,7 @@ func setPaths() {
 	} else {
 		dataDir = filepath.Join(os.Getenv("LOCALAPPDATA"), "csq-socks")
 	}
-	run = dataDir
-	cfgPath = filepath.Join(dataDir, "conn.json")
-	optPath = filepath.Join(dataDir, "settings.json")
-	vkPath = filepath.Join(dataDir, "vk.json")
-	devPath = filepath.Join(dataDir, "device")
-	logPath = filepath.Join(dataDir, "client.log")
+	placeFiles()
 	legacyConfig = filepath.Join(os.Getenv("APPDATA"), "csq-socks")
 	if legacyRun = filepath.Join(os.Getenv("LOCALAPPDATA"), "csq-socks"); legacyRun == dataDir {
 		legacyRun = ""
@@ -95,11 +87,12 @@ func ownFolder(dir string) bool {
 		return false
 	}
 	// LICENSE-csq-socks-exe.txt: in the archive since 1.0.4, missing here until 1.2.0, so no folder counted as its own.
-	// client-2.5.2.exe and client-2.5.3.exe: 1.0.1's and 1.0.2–1.1.3's, left when this one is unpacked over them.
-	ours := map[string]bool{"csq-socks.exe": true, "client-2.6.0.exe": true, "client-2.1.9.exe": true, "client-2.0.0.exe": true, "wintun.dll": true,
+	// client-2.5.2.exe, client-2.5.3.exe and client-2.6.0.exe: 1.0.1's, 1.0.2–1.1.3's and 1.2.0's, left when this one is
+	// unpacked over them.
+	ours := map[string]bool{"csq-socks.exe": true, "client-2.6.1.exe": true, "client-2.1.9.exe": true, "client-2.0.0.exe": true, "wintun.dll": true,
 		"README.md": true, "README.en.md": true, "LICENSE": true, "LICENSE-csqtt": true, "LICENSE-wintun.txt": true,
 		"LICENSE-csq-socks-exe.txt": true, "LICENSE-clients.txt": true, "NOTICE": true, "VERSION": true, "CLIENTS.sha256": true, "SHA256SUMS": true,
-		"source": true, "data": true, "client-2.5.2.exe": true, "client-2.5.3.exe": true}
+		"source": true, "data": true, "client-2.5.2.exe": true, "client-2.5.3.exe": true, "client-2.6.0.exe": true}
 	for _, e := range ents {
 		if !ours[e.Name()] {
 			return false
@@ -186,8 +179,21 @@ func legacyProgramDir() string {
 	return filepath.Join(pf, "csq-socks")
 }
 
-// legacyCleanup (elevated): 1.0.1's Program Files copy goes; a kill switch it left on becomes ours, still on
-func legacyCleanup() {
+// stopOld: a connection 1.0.1 started
+func stopOld() {
+	if legacyRun != "" {
+		if b, err := os.ReadFile(filepath.Join(legacyRun, "state.json")); err == nil {
+			var s state
+			if json.Unmarshal(b, &s) == nil && alive(s.Pid) {
+				killPid(s.Pid)
+			}
+			os.RemoveAll(legacyRun)
+		}
+	}
+}
+
+// liftOld (elevated): 1.0.1's Program Files copy goes; a kill switch it left on becomes ours, still on
+func liftOld() {
 	old := legacyProgramDir()
 	if old == "" {
 		return

@@ -1,0 +1,4 @@
+# ntpd knows the time: csq-socks waits for it after a power cut
+[ "$ACTION" = stratum ] || [ "$ACTION" = step ] || return 0
+mkdir -p -m 700 /tmp/csq-socks
+: > /tmp/csq-socks/clock

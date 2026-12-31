@@ -1,17 +1,19 @@
-// csq-socks for Windows: one csqtt client on this machine, exposed as a SOCKS5 proxy on 127.0.0.1:PORT (default 1089).
+// csq-socks for Windows and macOS: one csqtt client on this machine, exposed as a SOCKS5 proxy on 127.0.0.1:PORT (default 1089).
 // How: the client runs in its UDP mode (no --tun-uds: one raw IP packet per datagram on a 127.0.0.1 port), and a
 // userspace TCP/IP stack in this program is the other end of that port — so only what you point at the proxy uses the
 // tunnel; the machine's own routing is untouched, and no admin rights or driver are needed.
+// What differs between the systems is behind functions of the same names: sys_, paths_ and tun_ with the system's name. The Linux
+// program is ../csq-socks and ../linux, which share the settings, the link and the owner's part.
 //
-//	csq-socks set          — paste a csqtt:// link (2.0/2.1 plain, or 2.5/2.6 sealed); saved to data\conn.json next to this
-//	                         program (paths.go: everything csq-socks keeps is in its folder)
+//	csq-socks set          — paste a csqtt:// link (2.0/2.1 plain, or 2.5/2.6 sealed); saved to conn.json in the data
+//	                         folder (setPaths: on Windows data\ next to this program)
 //	csq-socks set -token   — paste your VK token, or the whole address the VK sign-in ended on (README: how to get it),
 //	                         at the prompt or through a pipe — never as an argument, which shell history keeps; saved to
-//	                         data\vk.json. A link's VK hashes are not used: see the ways below.
-//	csq-socks set -mtu N -dns X -port N -streams N
+//	                         vk.json there. A link's VK hashes are not used: see the ways below.
+//	csq-socks set -mtu N -dns X -port N -streams N -calls X
 //	                       — settings, kept in settings.json beside it (a new link keeps them); with a link saved, no paste.
 //	                         -dns: default (the server's DNS), an IP or IP,IP, tls://IP[:PORT][#NAME] (DoT),
-//	                         https://URL (DoH). -X default, or -reset for all.
+//	                         https://URL (DoH). -calls: own | server | links. -X default, or -reset for all.
 //	csq-socks up [PORT]    — connect; then use socks5h://127.0.0.1:PORT. With no link saved yet it asks for one first,
 //	                         and for the VK sign-in when it needs one: a 2.0/2.1 link always; a 2.5/2.6 link only once
 //	                         VK refuses the guest (the ways below).
@@ -25,22 +27,23 @@
 //
 // env (one run, over the settings): PORT (1089), N client streams (10), MTU (1500), DNS (as -dns), WAIT seconds to wait
 //
-//	for the tunnel (240; VK pauses 30–60 s on a flood), DEVID device id (the one in data\device, random per install): a
+//	for the tunnel (240; VK pauses 30–60 s on a flood), DEVID device id (the one in the file device, random per install): a
 //	2.0/2.1 server binds the password to it, and its client shows it to VK as the call's device.
 //
-// 2.0/2.1 and 2.5/2.6 do not talk to each other: the link's form picks the client (client-2.6.0.exe for a sealed
-// link — the csqtt 2.6.0 core, which sends the ICE checks a 2.6 server's «Защита от сканеров» needs and talks to 2.5.x
-// servers too; for a readable one client-2.1.9.exe, or client-2.0.0.exe once a 2.0 server refused it — next to this
+// 2.0/2.1 and 2.5/2.6 do not talk to each other: the link's form picks the client (client-2.6.1 for a sealed
+// link — the csqtt 2.6.1 core, which sends the ICE checks a 2.6 server's «Защита от сканеров» needs and talks to 2.5.x
+// servers too; for a readable one client-2.1.9, or client-2.0.0 once a 2.0 server refused it — next to this
 // program). The ways a run gets its VK calls: conn.firstWay (link.go); «С сервера» that gets none goes on as the 2.6
 // core's own call, as the 2.6 app's run does. The connection lives in a background csq-socks process ("csq-socks
-// daemon"), which holds the client in a job object: the client goes when it goes.
+// daemon"), which holds the client (holdClient): the client goes when it goes.
+// What the server's owner decides (csqtt 2.6.1) goes over the user's settings: controls.go.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,20 +60,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
-// helpText: the full guide, in Russian (csq-socks help)
-//
-//go:embed help.txt
-var helpText string
+var routed atomic.Bool // the core routes by the server's rule: some of what it brings comes past the tunnel (tun_linux.go)
 
 type state struct {
 	Pid    int      `json:"pid"`
@@ -81,8 +76,34 @@ type state struct {
 	TIP    string   `json:"tunnel_ip,omitempty"`
 	DNS    []string `json:"dns,omitempty"`
 	Phys   string   `json:"physical,omitempty"` // tun: the network the client's own traffic leaves by
-	Way    string   `json:"way,omitempty"`      // how the run gets its VK calls: server | own | account (conn.firstWay)
-	Need   string   `json:"need,omitempty"`     // failed: "token" — the 2.6 core asked for a VK token (VK_TOKEN_NEEDED)
+	Way    string   `json:"way,omitempty"`      // how the run gets its VK calls: server | own | hashes | account (plan.Way)
+	Owners bool     `json:"owners,omitempty"`   // that way is the owner's
+	Nets   string   `json:"networks,omitempty"` // a router's: how the home stands towards the server's users
+	Need   string   `json:"need,omitempty"`     // failed: "token" — the 2.6 core asked for a VK token (VK_TOKEN_NEEDED); "device" — the server has no place for this computer
+}
+
+// where the files are: dataDir (and exeDir, the clients') is the system's to choose (setPaths)
+var (
+	exeDir, dataDir          string
+	cfgPath, optPath, vkPath string
+	devPath, keyPath         string
+	ownerPath, noticesPath   string
+	factsPath                string
+	run, logPath             string
+	otherRun                 string // macOS: the way that did not run last keeps its log elsewhere
+)
+
+func placeFiles() {
+	run = dataDir
+	cfgPath = filepath.Join(dataDir, "conn.json")
+	optPath = filepath.Join(dataDir, "settings.json")
+	vkPath = filepath.Join(dataDir, "vk.json")
+	devPath = filepath.Join(dataDir, "device")
+	keyPath = filepath.Join(dataDir, "device-key")
+	ownerPath = filepath.Join(dataDir, "owner.json")
+	noticesPath = filepath.Join(dataDir, "messages.json")
+	factsPath = filepath.Join(run, "facts.json")
+	logPath = filepath.Join(run, "client.log")
 }
 
 func main() {
@@ -92,6 +113,13 @@ func main() {
 	if len(args) == 0 {
 		args = []string{""}
 	}
+	if done, err := ownCommand(args); done {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var err error
 	switch args[0] {
 	case "set":
@@ -100,18 +128,20 @@ func main() {
 		if len(args) > 1 {
 			os.Setenv("PORT", args[1])
 		}
-		err = connect("socks")
+		if err = mayRun("socks"); err == nil {
+			err = connect("socks")
+		}
 	case "tun":
-		if !elevated() {
-			err = fmt.Errorf("csq-socks tun запускается из терминала администратора («Запуск от имени администратора» или sudo в Windows).")
-		} else {
+		if err = mayRun("tun"); err == nil {
 			err = connect("tun")
 		}
 	case "status":
 		status()
+	case "log":
+		err = saveLog()
 	case "down":
 		if s, ok := readState(); (killSwitchOn() || ok && s.Mode == "tun") && !elevated() {
-			err = fmt.Errorf("После tun csq-socks down запускается из терминала администратора: он снимает блокировку.")
+			err = errors.New(downNeedsAdmin)
 			break
 		}
 		down()
@@ -123,8 +153,8 @@ func main() {
 	case "help", "-help", "--help", "-h", "/?":
 		fmt.Print("csq-socks " + version + "\n\n" + helpText)
 	default:
-		fmt.Println("Команды: csq-socks up [ПОРТ] | tun | status | down | set | set -token | set -mtu N -dns X -port N -streams N | set -reset")
-		fmt.Println("Справка: .\\csq-socks help")
+		fmt.Println(commandsLine)
+		fmt.Println(helpHint)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -193,9 +223,9 @@ func connect(mode string) error {
 		return fmt.Errorf("Войдите в VK: csq-socks set -token, и подключитесь снова.")
 	}
 	if killSwitchOn() { // the browser cannot reach VK through it
-		return fmt.Errorf("Войдите в VK, но сначала снимите блокировку прошлого tun: csq-socks down, затем csq-socks tun.")
+		return errors.New(signInBlocked)
 	}
-	windows.FlushConsoleInputBuffer(windows.Handle(os.Stdin.Fd())) // keys pressed while up waited do not answer it
+	dropTyped() // keys pressed while up waited do not answer it
 	fmt.Println()
 	fmt.Println("Войдите в VK.")
 	if err := askVK(); err != nil {
@@ -205,33 +235,48 @@ func connect(mode string) error {
 	return up(mode)
 }
 
-func console() bool {
-	var mode uint32
-	return windows.GetConsoleMode(windows.Handle(os.Stdin.Fd()), &mode) == nil
-}
-
 // askLink: the link; a wrong paste is explained and asked again, an empty line gives up
 func askLink() error {
 	fmt.Println("Нужна ссылка csqtt:// на сервер — её выдаёт администратор сервера.")
 	fmt.Println("Вставьте ссылку и нажмите Enter:")
 	for {
-		line, _ := stdin.ReadString('\n') // a last line without its newline counts too
+		line := askLine(false)
 		if strings.TrimSpace(line) == "" {
 			return fmt.Errorf("Ссылка не вставлена — ничего не сохранено.")
 		}
 		c, err := parseLink(line)
+		if err == nil && router && c.Line != "2.5" {
+			err = errors.New("Это ссылка сервера csqtt 2.0 или 2.1. На роутере csq-socks работает с серверами 2.5 и новее: попросите владельца сервера обновить его и дать новую ссылку.")
+		}
 		if err != nil {
 			fmt.Println(err)
 			fmt.Println("Вставьте ссылку ещё раз (пустая строка — выйти):")
 			continue
 		}
 		device()
-		if err := saveConn(c); err != nil {
+		return saveLink(c)
+	}
+}
+
+// saveLink: -networks on was said for one server: the link of another one takes it back, and before that link counts
+func saveLink(c conn) error {
+	was, _ := loadConn()
+	o := loadOpts()
+	other := o.Networks && was.Host != "" && !strings.EqualFold(was.Host, c.Host)
+	if o.Networks = o.Networks && !other; other {
+		if err := saveOpts(o); err != nil {
 			return err
 		}
-		fmt.Printf("Ссылка сохранена: сервер csqtt %s, %s:%s.\n", c.lineName(), c.Host, c.Port)
-		return nil
+		setNow()
 	}
+	if err := saveConn(c); err != nil {
+		return err
+	}
+	fmt.Printf("Ссылка сохранена: сервер csqtt %s, %s:%s.\n", c.lineName(), c.Host, c.Port)
+	if other {
+		fmt.Printf("Домашние сети закрыты: вы открывали их серверу %s, а это другой. Открыть этому: csq-socks set -networks on\n", was.Host)
+	}
+	return nil
 }
 
 // askVK: the VK sign-in, with the steps on the screen; the paste is not echoed (it is a key to the account)
@@ -250,7 +295,7 @@ func askVK() error {
 Вставьте адрес и нажмите Enter (на экране он не появится):
 `)
 	for {
-		text, _ := readHidden()
+		text := askLine(true)
 		if strings.TrimSpace(text) == "" {
 			return fmt.Errorf("Ничего не вставлено — вход не сохранён.")
 		}
@@ -264,7 +309,7 @@ func askVK() error {
 			return err
 		}
 		b, _ := json.Marshal(tok)
-		if err := writeFile(vkPath, append(b, '\n')); err != nil {
+		if err := replaceFile(vkPath, append(b, '\n')); err != nil {
 			return err
 		}
 		fmt.Printf("Вход в VK сохранён: аккаунт %s.\n", tok.account())
@@ -272,13 +317,12 @@ func askVK() error {
 	}
 }
 
-// writeFile: through a temporary file and a rename, so a process ending midway never leaves a file cut short
-func writeFile(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+func saveOpts(o settings) error {
+	if err := ensureData(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	b, _ := json.Marshal(o)
+	return replaceFile(optPath, append(b, '\n'))
 }
 
 func setLink(flags []string) error {
@@ -311,6 +355,12 @@ func setLink(flags []string) error {
 			return err
 		}
 		fmt.Println("Настройки: " + o.String())
+		setNow()
+		if c, err := loadConn(); err == nil {
+			for _, l := range setLines(ownerNow(c), readFacts(), optArgs) {
+				fmt.Println(l)
+			}
+		}
 	}
 	if tokSet {
 		return askVK()
@@ -329,24 +379,36 @@ func setLink(flags []string) error {
 	return nil
 }
 
-// readHidden: one line from the console with its echo off (a token is a key to the whole VK account); piped, as it is
-func readHidden() (string, error) {
-	h := windows.Handle(os.Stdin.Fd())
-	var mode uint32
-	if windows.GetConsoleMode(h, &mode) == nil {
-		windows.SetConsoleMode(h, mode&^windows.ENABLE_ECHO_INPUT)
+// askLine: one line typed or pasted, a last one without its newline too; hidden: not shown on the screen (a token is a key to the
+// whole VK account). From a pipe, as it is.
+func askLine(hidden bool) string {
+	if back := typing(hidden); back != nil {
 		defer func() {
-			windows.SetConsoleMode(h, mode)
-			fmt.Println()
+			back()
+			if hidden {
+				fmt.Println()
+			}
 		}()
 	}
-	return stdin.ReadString('\n')
+	s, _ := stdin.ReadString('\n')
+	var b []rune // a terminal that does not edit the line itself (macOS: typing) leaves a Backspace and a Ctrl-U in it
+	for _, r := range s {
+		switch {
+		case r == 0x15: // Ctrl-U: the line anew
+			b = nil
+		case r != 0x7f:
+			b = append(b, r)
+		case len(b) > 0:
+			b = b[:len(b)-1]
+		}
+	}
+	return string(b)
 }
 
 // device: this install's device id, random, made once (1.0.x passed "csq-socks" for everyone, and a 2.0/2.1 server
 // lets only one password hold an id). Its own file, not settings.json, which -reset clears.
 func device() string {
-	if b, err := os.ReadFile(devPath); err == nil {
+	if b, err := readFile(devPath); err == nil {
 		// only id characters: a file the hint had a user write (PowerShell's echo: UTF-16, a BOM, CRLF) still works
 		id := strings.Map(func(r rune) rune {
 			if r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
@@ -362,14 +424,73 @@ func device() string {
 	rand.Read(r)
 	id := hex.EncodeToString(r)
 	if ensureData() == nil {
-		os.WriteFile(devPath, []byte(id+"\n"), 0o600)
+		replaceFile(devPath, []byte(id+"\n"))
 	}
 	return id
 }
 
+// deviceKey: what a 2.6.1 core makes this install's id for a 2.5/2.6 server from (with the password, so two servers never see the
+// same id); made once and kept, never sent. Its own file: `device` is the id 2.0/2.1 servers already hold.
+func deviceKey() (string, error) {
+	if b, err := readFile(keyPath); err == nil && len(strings.TrimSpace(string(b))) == 32 {
+		return strings.TrimSpace(string(b)), nil
+	}
+	r := make([]byte, 16)
+	rand.Read(r)
+	key := hex.EncodeToString(r)
+	if err := ensureData(); err != nil {
+		return "", err
+	}
+	return key, replaceFile(keyPath, []byte(key+"\n"))
+}
+
+// planRun: how the next run connects, the owner's settings over the user's
+func planRun(c conn, tok vkToken) (plan, settings, owner) {
+	s, o := loadOpts().eff(), loadOwnerFor(ownerPath, c, tok.Token != "")
+	n, _ := strconv.Atoi(os.Getenv("N"))
+	return makePlan(c, s, o, n, os.Getenv("DNS"), tok.Token != "", ""), s, o
+}
+
+// ownerNow: the owner's settings as the next run takes them (planRun)
+func ownerNow(c conn) owner {
+	tok, _ := loadToken()
+	return loadOwnerFor(ownerPath, c, tok.Token != "")
+}
+
+func readFacts() (f facts) {
+	if b, err := readFile(factsPath); err == nil {
+		json.Unmarshal(b, &f)
+	}
+	return f
+}
+
+// cannotStart: the owner's way lacks what it starts with (why): the user's own choice acts from here, until the owner sends
+// another set; with none made, it is offered
+func cannotStart(c conn, why string) {
+	o := loadOwner(ownerPath, c)
+	o.Stuck = why
+	if err := saveOwner(ownerPath, o); err != nil {
+		fmt.Println(err)
+	}
+	if loadOpts().Calls == "" {
+		fmt.Println(otherWayLine(o))
+	}
+}
+
+// sayOwner: what the server's owner decides and writes, once connected
+func sayOwner(c conn) {
+	if c.Line != "2.5" {
+		return
+	}
+	f := heardFacts(readFacts)
+	for _, l := range append(reportLines(loadOpts().eff(), ownerNow(c), f, true), showNotices(noticesPath, c, false, time.Now())...) {
+		fmt.Println(l)
+	}
+}
+
 func loadToken() (vkToken, error) {
 	var v vkToken
-	b, err := os.ReadFile(vkPath)
+	b, err := readFile(vkPath)
 	if err != nil || len(b) == 0 {
 		return v, fmt.Errorf("%s", noToken)
 	}
@@ -384,31 +505,34 @@ func saveConn(c conn) error {
 		return err
 	}
 	b, _ := json.Marshal(c)
-	return writeFile(cfgPath, append(b, '\n'))
+	return replaceFile(cfgPath, append(b, '\n'))
 }
 
 func loadConn() (conn, error) {
 	var c conn
-	b, err := os.ReadFile(cfgPath)
+	b, err := readFile(cfgPath)
 	if err != nil || len(b) == 0 {
 		return c, fmt.Errorf("Нет ссылки на сервер: csq-socks set.")
 	}
 	return c, json.Unmarshal(b, &c)
 }
 
-func readState() (state, bool) {
+func readState() (state, bool) { return stateIn(run) }
+
+func stateIn(dir string) (state, bool) {
 	var s state
-	b, err := os.ReadFile(filepath.Join(run, "state.json"))
+	b, err := readFile(filepath.Join(dir, "state.json"))
 	if err != nil || json.Unmarshal(b, &s) != nil {
 		return s, false
 	}
 	return s, true
 }
 
+// writeState: one temporary name, not replaceFile's: down can end this process in the middle of it, and nothing may pile up
 func writeState(s state) {
 	b, _ := json.Marshal(s)
 	tmp := filepath.Join(run, "state.json.tmp")
-	if os.WriteFile(tmp, b, 0o600) != nil {
+	if os.WriteFile(tmp, b, 0o644) != nil {
 		return
 	}
 	// the rename fails while a reader (up polls every 250 ms, status) holds state.json open: os.ReadFile opens it without
@@ -421,30 +545,6 @@ func writeState(s state) {
 	}
 }
 
-// alive: the pid still runs this very program (a reused pid is someone else's)
-func alive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(h)
-	var code uint32
-	if windows.GetExitCodeProcess(h, &code) != nil || code != 259 { // STILL_ACTIVE
-		return false
-	}
-	buf := make([]uint16, windows.MAX_PATH)
-	n := uint32(len(buf))
-	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
-		return false
-	}
-	// by the exe's name, not its path: a second copy of csq-socks.exe must still see this one
-	self, _ := os.Executable()
-	return strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:n])), filepath.Base(self))
-}
-
 func up(mode string) error {
 	c, err := loadConn()
 	if err != nil {
@@ -455,7 +555,25 @@ func up(mode string) error {
 		return err
 	}
 	if s, ok := readState(); ok && alive(s.Pid) {
-		return fmt.Errorf("Уже подключено (%s): сначала csq-socks down.", s.Mode)
+		if router && s.Phase != "up" {
+			return errors.New("csq-socks уже включён, но туннеля сейчас нет: он подключится сам. Попробовать сразу: /etc/init.d/csq-socks restart")
+		}
+		return fmt.Errorf("Уже подключено (%s): сначала csq-socks down.", map[bool]string{true: "up", false: s.Mode}[router && s.Mode != "tun"])
+	}
+	pl, _, _ := planRun(c, tok)
+	if pl.Need != "" {
+		fmt.Println(needLine(pl))
+		why := pl.Need
+		if pl.OwnersWay {
+			cannotStart(c, why)
+			pl, _, _ = planRun(c, tok)
+		}
+		switch pl.Need {
+		case stuckSignIn:
+			return errVKNeeded
+		case stuckLinks:
+			return fmt.Errorf("Не подключено.")
+		}
 	}
 	port := envInt("PORT", loadOpts().eff().Port)
 	if _, err := checkDNS(env("DNS", loadOpts().eff().DNS)); err != nil {
@@ -465,9 +583,9 @@ func up(mode string) error {
 	// tun that fails leaves it on; up cannot run under it
 	ks := killSwitchOn()
 	if ks && mode != "tun" {
-		return fmt.Errorf("Блокировка прошлого csq-socks tun всё ещё включена и не пропускает трафик: сначала выполните csq-socks down из терминала администратора.")
+		return errors.New(upBlocked)
 	}
-	if mode != "tun" {
+	if mode != "tun" && !router {
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
 			next := port + 1
 			if next > 65535 {
@@ -478,37 +596,35 @@ func up(mode string) error {
 			l.Close()
 		}
 	}
-	stopDaemon()
+	if !router || !ks { // a router's home that is shut keeps its mode, and nothing runs
+		stopDaemon()
+	}
 	if err := ensureData(); err != nil {
 		return err
 	}
-	os.WriteFile(logPath, nil, 0o600)
-	self, _ := os.Executable()
-	cmd := exec.Command(self, "daemon", mode, strconv.Itoa(port))
-	cmd.Dir = exeDir
-	// its own process, no console, out of the job a terminal or an ssh session puts this one in
-	flags := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags | windows.CREATE_BREAKAWAY_FROM_JOB}
-	if err := cmd.Start(); err != nil {
-		cmd = exec.Command(self, "daemon", mode, strconv.Itoa(port))
-		cmd.Dir = exeDir
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
-		if err := cmd.Start(); err != nil {
-			return err
-		}
+	keepLog()
+	os.WriteFile(logPath, []byte(startLine(mode)), 0o600)
+	given(logPath)
+	removeFile(factsPath)
+	if mode == "tun" && !pl.LAN && !router { // on a router the home's own networks stay reachable
+		fmt.Println(lanLine)
 	}
-	pid := cmd.Process.Pid
-	cmd.Process.Release()
+	startNote(mode)
+	self, _ := os.Executable()
+	pid, err := startDetached(self, "daemon", mode, strconv.Itoa(port))
+	if err != nil {
+		return err
+	}
 	peer := net.JoinHostPort(c.Host, c.Port)
-	sayWay(peer, c, c.firstWay(), tok)
+	sayWay(peer, c, pl.Way, tok)
 	switchNote := func() { // the daemon found the other readable version, or «С сервера» got no calls
 		if n, err := loadConn(); err == nil && n.Line != c.Line {
 			fmt.Printf("Это сервер csqtt %s: запущен его клиент (для этой ссылки запомнено).\n", n.Line)
 		}
 		// what the daemon did, not what the log says: a password the server refused is no fallback
-		if s, ok := readState(); ok && s.Pid == pid && c.firstWay() == "server" && s.Way == "own" {
+		if s, ok := readState(); ok && s.Pid == pid && pl.Way == wayServer && s.Way == wayOwn {
 			why := "сервер их не дал"
-			if b, err := os.ReadFile(logPath); err == nil {
+			if b, err := readFile(logPath); err == nil {
 				if m := reServerGone.FindStringSubmatch(string(b)); m != nil {
 					why = strings.TrimSpace(m[1])
 				}
@@ -521,20 +637,36 @@ func up(mode string) error {
 	for i := 0; i < wait*4; i++ {
 		time.Sleep(250 * time.Millisecond)
 		s, ok := readState()
+		if ok && s.Pid == pid && s.Phase == "up" && router {
+			switchNote()
+			connectedLines(mode, s)
+			sayOwner(c)
+			sayExit("Внешний IP туннеля", exitIPDirect)
+			return nil
+		}
 		if ok && s.Pid == pid && s.Phase == "up" && mode == "tun" {
 			switchNote()
 			fmt.Printf("Подключено, весь трафик идёт через туннель: %s %s, DNS %s; сеть %s.\n", adapter, s.TIP, strings.Join(s.DNS, ","), s.Phys)
-			fmt.Printf("Внешний IP: %s\n", exitIPDirect())
+			sayOwner(c)
+			sayExit("Внешний IP", exitIPDirect)
 			return nil
 		}
 		if ok && s.Pid == pid && s.Phase == "up" {
 			switchNote()
 			fmt.Printf("Подключено: туннель %s, DNS %s. Прокси SOCKS5 — 127.0.0.1:%d (указывайте socks5h, чтобы и имена шли через туннель).\n",
 				s.TIP, strings.Join(s.DNS, ","), s.Port)
+			sayOwner(c)
 			return nil
 		}
 		if (ok && s.Pid == pid && s.Phase == "failed") || !alive(pid) {
 			switchNote()
+			// no place for this computer: another try, or another way, gets the same
+			if ok && s.Pid == pid && s.Need == "device" {
+				fmt.Println("Не подключено.")
+				fmt.Println(readFacts().stopText())
+				giveUp(mode, ks)
+				os.Exit(1)
+			}
 			// the 2.6 core asked for a VK token: with a sign-in saved, VK refused it; with none, VK did not let the guest in
 			if ok && s.Pid == pid && s.Need == "token" {
 				giveUp(mode, ks)
@@ -543,18 +675,22 @@ func up(mode string) error {
 					return notConnected(true)
 				}
 				why := ""
-				if b, err := os.ReadFile(logPath); err == nil {
+				if b, err := readFile(logPath); err == nil {
 					if m := reGuestWhy.FindStringSubmatch(string(b)); m != nil {
 						why = " (" + strings.TrimSpace(m[1]) + ")"
 					}
 				}
 				fmt.Printf("Без входа (гостем VK Teams) звонок не получился%s: нужен вход в VK.\n", why)
+				if s.Owners {
+					cannotStart(c, stuckSignIn)
+				}
 				return errVKNeeded
 			}
 			fmt.Println(sentence(firstNonEmpty(s.Detail, "Соединение прервалось")) + " Последние строки лога клиента:")
 			logTail(20)
 			refused := printVKHint()
 			giveUp(mode, ks)
+			sayLogHint(refused)
 			return notConnected(refused)
 		}
 	}
@@ -562,12 +698,20 @@ func up(mode string) error {
 	fmt.Printf("Туннель не поднялся за %d с. Последние строки лога клиента:\n", wait)
 	logTail(20)
 	refused := printVKHint()
-	if b, err := os.ReadFile(logPath); err == nil && noReply(string(b)) {
+	if b, err := readFile(logPath); err == nil && noReply(string(b)) {
 		fmt.Println("Сервер ни разу не ответил. Нечитаемая ссылка (csqtt 2.5/2.6) работает только с сервером 2.5 или 2.6, читаемая\n" +
 			"(2.0/2.1) — только с 2.0 или 2.1. Если версия сервера другая, возьмите его новую ссылку: csq-socks set.")
 	}
 	giveUp(mode, ks)
+	sayLogHint(refused)
 	return notConnected(refused)
+}
+
+// sayLogHint: a sign-in VK refused is asked for anew at once, and needs no help
+func sayLogHint(refused bool) {
+	if !refused {
+		fmt.Println(logHint)
+	}
 }
 
 // sayWay: how this run gets its calls, said at the start and again at «С сервера»'s fallback
@@ -575,6 +719,8 @@ func sayWay(peer string, c conn, way string, tok vkToken) {
 	switch way {
 	case "server":
 		fmt.Printf("Подключение к %s (csqtt %s) через звонки VK сервера («С сервера»): входить в VK не нужно.\n", peer, c.shown())
+	case wayLinks:
+		fmt.Printf("Подключение к %s (csqtt %s) через звонки по ссылкам, которые дал сервер.\n", peer, c.shown())
 	case "own":
 		if tok.Token != "" {
 			fmt.Printf("Подключение к %s (csqtt %s) через свой звонок: гостем VK Teams, без входа, а если VK не пустит гостя — на аккаунте VK %s.\n",
@@ -633,11 +779,17 @@ func vkHint(log string) string {
 	return ""
 }
 
+// tryLine: where a router's run begins in the log: it tries by itself, and an earlier answer of VK may no longer hold
+const tryLine = "--- csq-socks: новая попытка ---"
+
 // printVKHint: what the log says to do; true when VK refused the saved sign-in (API 5, or 18: deleted or banned)
 func printVKHint() bool {
-	b, err := os.ReadFile(logPath)
+	b, err := readFile(logPath)
 	if err != nil {
 		return false
+	}
+	if i := bytes.LastIndex(b, []byte(tryLine)); i >= 0 {
+		b = b[i:]
 	}
 	if h := vkHint(string(b)); h != "" {
 		fmt.Println(h)
@@ -650,7 +802,7 @@ func printVKHint() bool {
 // notConnected: after a failed up — a sign-in VK refused is forgotten, so connect asks for a new one
 func notConnected(refused bool) error {
 	if refused {
-		os.Remove(vkPath)
+		removeFile(vkPath)
 		return errVKRefused
 	}
 	return fmt.Errorf("Не подключено.")
@@ -668,6 +820,9 @@ func devHint(log string) {
 
 // giveUp: a tun that did not connect leaves the kill switch as it found it — on if an earlier tun left it on
 func giveUp(mode string, ks bool) {
+	if ks && stopShut() {
+		return
+	}
 	stopDaemon()
 	if mode == "tun" && !ks {
 		liftKillSwitch()
@@ -680,13 +835,6 @@ func sentence(s string) string {
 		return s
 	}
 	return s + "."
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // phaseRU: the daemon's phase, as status shows it
@@ -706,7 +854,9 @@ func phaseRU(p string) string {
 
 func status() {
 	s, ok := readState()
-	if ok && s.Mode == "tun" && alive(s.Pid) {
+	if router {
+		statusHead(s, ok && alive(s.Pid))
+	} else if ok && s.Mode == "tun" && alive(s.Pid) {
 		if s.Phase == "blocked" {
 			fmt.Println("Клиент: не запущен — " + s.Detail)
 		} else {
@@ -719,11 +869,11 @@ func status() {
 		fmt.Printf("Режим: весь трафик через туннель (%s), блокировка включена; сеть %s\n", adapter, s.Phys)
 		fmt.Println("Настройки: " + loadOpts().String())
 		if s.Phase == "up" {
-			fmt.Printf("Внешний IP: %s\n", exitIPDirect())
+			sayExit("Внешний IP", exitIPDirect)
 		}
 	} else if killSwitchOn() {
 		fmt.Println("Клиент: не запущен")
-		fmt.Println("Блокировка: включена — трафик закрыт до csq-socks down (из терминала администратора)")
+		fmt.Println(nowBlocked)
 	} else if !ok || !alive(s.Pid) {
 		fmt.Println("Клиент: не запущен")
 		fmt.Println("Прокси: не запущен")
@@ -733,14 +883,16 @@ func status() {
 		fmt.Printf("Клиент: работает, туннель %s\n", s.TIP)
 		fmt.Printf("Прокси: 127.0.0.1:%d\n", s.Port)
 	}
-	if !(ok && s.Mode == "tun" && alive(s.Pid)) {
+	if router || !(ok && s.Mode == "tun" && alive(s.Pid)) {
 		fmt.Println("Настройки: " + loadOpts().String())
 	}
 	if ok && alive(s.Pid) {
-		log, _ := os.ReadFile(logPath)
+		log, _ := readFile(logPath)
 		switch s.Way {
 		case "server":
 			fmt.Println("Звонки VK: с сервера")
+		case wayLinks:
+			fmt.Println("Звонки: по ссылкам сервера")
 		case "own":
 			if m := reIdentity.FindAllString(string(log), -1); m != nil && strings.HasSuffix(m[len(m)-1], "гость") {
 				fmt.Println("Звонок: свой, гостем VK Teams (без входа)")
@@ -757,23 +909,95 @@ func status() {
 	} else {
 		fmt.Println("VK: входа нет — csq-socks up попросит войти")
 	}
-	if ok && s.Mode != "tun" && alive(s.Pid) && s.Phase == "up" {
-		fmt.Printf("Внешний IP через прокси: %s\n", exitIP(s.Port))
+	if c, err := loadConn(); err == nil && c.Line == "2.5" {
+		f := readFacts()
+		live := ok && alive(s.Pid) && s.Phase != "failed"
+		if f.Stop != "" {
+			fmt.Println(f.stopText())
+		}
+		for _, l := range append(reportLines(loadOpts().eff(), ownerNow(c), f, live && f.Stop == ""), showNotices(noticesPath, c, true, time.Now())...) {
+			fmt.Println(l)
+		}
+	}
+	if ok && s.Mode != "tun" && alive(s.Pid) && s.Phase == "up" && !router {
+		sayExit("Внешний IP через прокси", func() string { return exitIP(s.Port) })
 	}
 	fmt.Println("Файлы: " + dataDir)
 	if _, err := os.Stat(logPath); err == nil {
-		fmt.Println("Последние строки лога клиента:")
-		logTail(5)
-		if !ok || !alive(s.Pid) || s.Phase == "blocked" || s.Phase == "failed" {
+		if !forLog {
+			fmt.Println("Последние строки лога клиента:")
+			logTail(5)
+		}
+		if !ok || !alive(s.Pid) || s.Phase == "blocked" || s.Phase == "failed" || router && s.Phase != "up" {
 			printVKHint()
 		}
+	}
+}
+
+// startLine: a log's first line: the client's own say no time and no way
+func startLine(mode string) string {
+	if mode != "tun" {
+		mode = "up"
+	}
+	return fmt.Sprintf("--- csq-socks %s, %s, %s ---\n", version, mode, time.Now().Format("02.01.2006 15:04:05 -07:00"))
+}
+
+// keepLog: every start has a log of its own; the one before it stays, for csq-socks log
+func keepLog() {
+	cutLog()
+	if i, err := os.Stat(logPath); err == nil && i.Size() > 0 {
+		os.Rename(logPath, lastLog(logPath))
+	}
+}
+
+// saveLog: csq-socks log (report.go)
+func saveLog() error {
+	fmt.Println("Собираю файл, это до 20 секунд…")
+	forLog = true
+	logs := []string{logPath, lastLog(logPath)}
+	if otherRun != "" {
+		p := filepath.Join(otherRun, "client.log")
+		logs = append(logs, p, lastLog(p))
+	}
+	name, err := saveReport(version, dataDir, readFacts(), systemLines(), printed(status), logs, reportMore(), reportDirs())
+	if err == nil {
+		reportSaid(name)
+	}
+	return err
+}
+
+// printed: what do prints
+func printed(do func()) string {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err.Error()
+	}
+	screen := os.Stdout
+	os.Stdout = w
+	all := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		all <- string(b)
+	}()
+	do()
+	os.Stdout = screen
+	w.Close()
+	return <-all
+}
+
+// exitURL: it says the visitor's address and is not on the core's list of Russian sites: a listed one would be asked past the tunnel
+const exitURL = "https://ipv4.icanhazip.com"
+
+func sayExit(what string, ask func() string) {
+	if readFacts().exitShown() {
+		fmt.Println(what + ": " + ask())
 	}
 }
 
 func exitIP(port int) string {
 	pu, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", port)) // Go sends the name to the proxy either way
 	hc := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
-	req, _ := http.NewRequest("GET", "https://ifconfig.me", nil)
+	req, _ := http.NewRequest("GET", exitURL, nil)
 	req.Header.Set("User-Agent", "curl/8")
 	r, err := hc.Do(req)
 	if err != nil {
@@ -785,10 +1009,10 @@ func exitIP(port int) string {
 }
 
 func logTail(n int) {
-	b, _ := os.ReadFile(logPath)
+	b, _ := readFile(logPath)
 	var keep []string
 	for _, l := range strings.Split(strings.TrimRight(string(b), "\r\n"), "\n") {
-		if l != "" && !strings.Contains(l, "СТАТИСТИКА") {
+		if l != "" && !strings.Contains(l, "СТАТИСТИКА") && !strings.Contains(l, "[STDIN]") { // [STDIN]: a rule, as long as it is
 			keep = append(keep, strings.TrimRight(l, "\r"))
 		}
 	}
@@ -804,58 +1028,28 @@ func logTail(n int) {
 func down() {
 	stopDaemon()
 	if elevated() {
-		legacyCleanup()
+		liftOld()
 		liftKillSwitch()
 	}
 }
 
 func stopDaemon() {
-	if legacyRun != "" { // a connection 1.0.1 started
-		if b, err := os.ReadFile(filepath.Join(legacyRun, "state.json")); err == nil {
-			var s state
-			if json.Unmarshal(b, &s) == nil && alive(s.Pid) {
-				killPid(s.Pid)
-			}
-			os.RemoveAll(legacyRun)
-		}
-	}
-	if s, ok := readState(); ok && alive(s.Pid) {
+	stopOld()
+	stopIn(run)
+}
+
+func stopIn(dir string) {
+	if s, ok := stateIn(dir); ok && alive(s.Pid) {
 		// first as the app stops its client (it leaves its VK call, releases its relays), then for sure
-		if ev, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, windows.StringToUTF16Ptr(stopEventName(s.Pid))); err == nil {
-			windows.SetEvent(ev)
-			windows.CloseHandle(ev)
+		if askStop(s.Pid) {
 			for i := 0; i < 28 && alive(s.Pid); i++ {
 				time.Sleep(250 * time.Millisecond)
 			}
 		}
 		killPid(s.Pid)
 	}
-	os.Remove(filepath.Join(run, "state.json"))
-}
-
-func stopEventName(pid int) string {
-	return fmt.Sprintf(`Local\csq-socks-stop-%d`, pid)
-}
-
-func killPid(pid int) {
-	if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(pid)); err == nil {
-		windows.TerminateProcess(h, 0) // the job object takes the client with it, the adapter goes with us
-		windows.WaitForSingleObject(h, 5000)
-		windows.CloseHandle(h)
-	}
-}
-
-// killOnClose: a job whose last handle closing (this process ending, however it ends) kills every process in it
-func killOnClose() (windows.Handle, error) {
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return 0, err
-	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
-	return job, err
+	removeFile(filepath.Join(dir, "state.json"))
+	removeFile(filepath.Join(dir, "facts.json"))
 }
 
 var (
@@ -870,7 +1064,13 @@ func daemon(args []string) error {
 	mode := args[0]
 	port, _ := strconv.Atoi(args[1])
 	st := state{Pid: os.Getpid(), Port: port, Mode: mode, Phase: "connecting"}
-	writeState(st)
+	why, need := lastTry() // a router's: status names it until this try has an end of its own
+	connecting := func() {
+		s := st
+		s.Detail, s.Need = why, need
+		writeState(s)
+	}
+	connecting()
 	fail := func(why string) error {
 		st.Phase, st.Detail = "failed", why
 		writeState(st)
@@ -884,75 +1084,118 @@ func daemon(args []string) error {
 	if err != nil && c.Line != "2.5" {
 		return fail(err.Error())
 	}
-	way := c.firstWay()
-	o := loadOpts().eff()
-	devID := device()
-	// csq-socks down sets this event: the client then stops as the app stops it (clientRun.stop), and this process ends
-	var current atomic.Pointer[clientRun]
-	if ev, err := windows.CreateEvent(nil, 1, 0, windows.StringToUTF16Ptr(stopEventName(os.Getpid()))); err == nil {
-		go func() {
-			windows.WaitForSingleObject(ev, windows.INFINITE)
-			current.Load().stop()
-			os.Exit(0)
-		}()
+	pl, o, own := planRun(c, tok)
+	if router && pl.Need != "" { // at power-on nobody is asked: as up does it
+		why := pl.Need
+		if pl.OwnersWay {
+			cannotStart(c, why)
+			pl, o, own = planRun(c, tok)
+		}
+		if pl.Need != "" {
+			return fail(needLine(pl))
+		}
 	}
-	var clientPath string // tun too: the kill switch lets this exe through, run elevated
-	var ph physical
+	devID := device()
+	key := ""
+	// the server has no place for this computer: said once, and the client is not started again
+	placeless := make(chan struct{}, 1)
+	var track *tracker
+	if c.Line == "2.5" {
+		if key, err = deviceKey(); err != nil {
+			return fail(err.Error())
+		}
+		say := func(l string) {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				f.WriteString(l + "\n")
+				f.Close()
+			}
+		}
+		track = newTracker(ownerPath, noticesPath, c, say, func(v facts) {
+			b, _ := json.Marshal(v)
+			replaceFile(factsPath, append(b, '\n'))
+			routed.Store(v.inForce() != nil)
+			if v.Stop != "" {
+				select {
+				case placeless <- struct{}{}:
+				default:
+				}
+			}
+		})
+		go track.follow()
+	}
+	rested := ""
+	if pl.PlainDNS {
+		rested = env("DNS", o.DNS)
+	}
+	// csq-socks down asks for this (askStop): the client then stops as the app stops it (clientRun.stop), and this process ends
+	var current atomic.Pointer[clientRun]
+	onStop(func() {
+		current.Load().stop()
+		os.Exit(0)
+	})
+	var ph physical // none: up
 	switched := false
-	start := func(bind netip.Addr) (*clientRun, error) {
-		client := clientFor(c.Line)
-		clientPath = filepath.Join(exeDir, client)
+	start := func(ph physical) (*clientRun, error) {
 		// «С сервера» got no calls (out of reach, or its own refusal): this run goes on as the 2.6 core's own call, as the
 		// 2.6 app's run does — also when tun starts the client again on another network; the next up asks the server again
 		if prev := current.Load(); prev != nil && prev.gone.Load() {
-			way = "own"
+			lan, dns := pl.LAN, pl.DNS // the tunnel stands on them already
+			pl = makePlan(c, o, own, envInt("N", 0), "", tok.Token != "", wayOwn)
+			pl.LAN, pl.DNS = lan, dns
 		}
-		st.Way = way
-		writeState(st)
-		// the first line on its stdin (startClient): «С сервера» — an empty TURN_LOGINS_BOOTSTRAP: (no logins kept: the
-		// server gives them); its own call — the VK token, or an empty one under «Авто» with no sign-in saved. No
-		// CSQTT_DEVICE_KEY: csq-socks is the password's one legacy device on a 2.6 server, which no device limit refuses.
-		a := []string{"--peer", net.JoinHostPort(c.Host, c.Port)}
-		boot := tok.bootLine()
-		switch way {
-		case "server":
-			a = append(a, "--vk-hash-mode", "server", "--vk-auth-mode", "server")
-			boot = "TURN_LOGINS_BOOTSTRAP:\n"
-		case "own":
-			a = append(a, "--vk-hash-mode", "auto_js", "--vk-auth-mode", "auto_js", "--vk-identity", "auto")
-		default:
-			a = append(a, "--vk-hash-mode", "auto_js", "--vk-auth-mode", "auto_js", "--password", c.Password, "--device-id", env("DEVID", devID))
+		st.Way, st.Owners = pl.Way, pl.OwnersWay
+		if st.Phase == "connecting" {
+			connecting()
+		} else {
+			writeState(st)
+		}
+		// the way's flags; a 2.0/2.1 server's client takes the password and the id as flags too
+		a := append([]string{"--peer", net.JoinHostPort(c.Host, c.Port)}, pl.args()...)
+		if pl.Way == wayAccount {
+			a = append(a, "--password", c.Password, "--device-id", env("DEVID", devID))
 		}
 		// a new generation each start, as the app does: the server then replaces the last run's streams at once
 		salt := make([]byte, 8)
 		rand.Read(salt)
-		a = append(a, "-n", env("N", strconv.Itoa(o.Streams)), "--listen", "127.0.0.1:0",
-			"--gen", strconv.FormatInt(time.Now().UnixMilli(), 10), "--salt", hex.EncodeToString(salt))
-		if bind.IsValid() { // tun: its own traffic leaves by the physical network
-			a = append(a, "--bind-ip", bind.String())
-		}
+		a = append(a, "--listen", "127.0.0.1:0", "--gen", strconv.FormatInt(time.Now().UnixMilli(), 10), "--salt", hex.EncodeToString(salt))
+		a = append(a, ph.bindArgs()...)          // tun: its own traffic leaves by the physical network
+		pl.NoDNS = loadOwner(ownerPath, c).NoDNS // the server may have said it since the run began
+		a = append(a, pl.dnsArgs(networkDNS)...)
 		refusal := ""
 		if !switched {
 			refusal = otherRefusal[c.Line]
 		}
-		cl, err := startClient(clientPath, a, c.Password, boot, refusal)
+		var line func(string) bool
+		commands := make(chan string, 64)
+		if track != nil {
+			track.process(func(l string) { commands <- l }, own, pl.DNS, rested)
+			line = func(l string) bool {
+				onLine(l)
+				return track.line(l)
+			}
+		}
+		cl, err := startClient(filepath.Join(exeDir, clientFor(c.Line)), a, append(append(pl.env(key), coreEnv(c.Host)...), "CSQTT_PASSWORD="+c.Password), pl.boot(tok), commands, line, refusal)
 		if err == nil {
 			current.Store(cl)
 		}
 		return cl, err
 	}
-	if mode == "tun" {
-		legacyCleanup()
+	if mode == "tun" || router {
+		liftOld()
 		if ph, err = physicalNet(); err != nil {
 			return fail(err.Error())
 		}
 	}
-	cl, err := start(ph.ip)
+	cl, err := start(ph)
 	if err != nil {
 		return fail(err.Error())
 	}
 	var f [3]string
 	var deniedFor <-chan time.Time // a refusal the server keeps giving: after 20 s, no use waiting out WAIT
+	var patience <-chan time.Time  // a router's run has no WAIT: another one asks for the server's address anew
+	if router {
+		patience = time.After(10 * time.Minute)
+	}
 wait:
 	for {
 		select {
@@ -961,9 +1204,13 @@ wait:
 		case <-cl.serverGone: // «С сервера» got no calls: start goes on as its own call
 			cl.stop()
 			deniedFor = nil
-			if cl, err = start(ph.ip); err != nil {
+			if cl, err = start(ph); err != nil {
 				return fail(err.Error())
 			}
+		case <-placeless:
+			cl.stop()
+			st.Need = "device"
+			return fail("Сервер не принял " + thisDevice)
 		case <-cl.tokenNeeded:
 			// the 2.6 core asks for a VK token csq-socks cannot give: the guest got no way in with no sign-in saved, or VK
 			// refused the saved one — up says which and asks for a sign-in. The client is still in its start and holds no
@@ -974,6 +1221,9 @@ wait:
 			return fail("Нужен вход в VK")
 		case <-cl.exited:
 			return fail("Клиент завершился")
+		case <-patience:
+			cl.stop()
+			return fail("Сервер не отвечает")
 		case <-cl.denied:
 			deniedFor = time.After(20 * time.Second)
 		case <-deniedFor:
@@ -991,7 +1241,7 @@ wait:
 			}
 			saveConn(c)
 			deniedFor = nil
-			if cl, err = start(ph.ip); err != nil {
+			if cl, err = start(ph); err != nil {
 				return fail(err.Error())
 			}
 		}
@@ -1001,11 +1251,11 @@ wait:
 		return fail("Неверный адрес туннеля " + f[1])
 	}
 	cport, _ := strconv.Atoi(f[0])
-	if mode == "tun" {
-		return tunRun(&st, fail, cl, clientPath, cport, tip, strings.Split(firstNonEmpty(f[2], "1.1.1.1"), ","), o, ph, start)
+	if mode == "tun" || router {
+		return tunRun(&st, fail, cl, cport, tip, strings.Split(firstNonEmpty(f[2], "1.1.1.1"), ","), o, pl, ph, start, placeless)
 	}
 	// DoT/DoH: the proxy asks that server; the stack keeps the server's DNS, for a DoH URL's own host
-	spec, rdns := env("DNS", o.DNS), ""
+	spec, rdns := pl.DNS, ""
 	if v, err := checkDNS(spec); err == nil {
 		spec = v
 	}
@@ -1023,53 +1273,20 @@ wait:
 			dns = append(dns, a)
 		}
 	}
-	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{tip}, dns, envInt("MTU", o.MTU))
+	stackDial, err := openStack(tip, dns, envInt("MTU", o.MTU), cport)
 	if err != nil {
-		return fail("Сетевой стек: " + err.Error())
+		return fail(err.Error())
 	}
-	uc, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: cport})
-	if err != nil {
-		return fail("Порт клиента: " + err.Error())
-	}
-	uc.SetReadBuffer(1 << 20)
-	uc.SetWriteBuffer(1 << 20)
-	go func() { // stack → client
-		bufs, sizes := [][]byte{make([]byte, 65535)}, []int{0}
-		for {
-			n, err := dev.Read(bufs, sizes, 0)
-			if err != nil {
-				return
-			}
-			for i := 0; i < n; i++ {
-				uc.Write(bufs[i][:sizes[i]])
-			}
-		}
-	}()
-	go func() { // client → stack
-		buf := make([]byte, 65535)
-		for {
-			n, err := uc.Read(buf)
-			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					continue
-				}
-				// the client not listening yet answers ICMP port unreachable, which Windows reports here
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			dev.Write([][]byte{buf[:n]}, 0)
-		}
-	}()
 	ls, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return fail(fmt.Sprintf("Порт %d: %v", port, err))
 	}
 	dial := func(ctx context.Context, host string, port uint16) (net.Conn, error) {
-		return tnet.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+		return stackDial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	}
 	st.Phase, st.TIP = "up", tip.String()
 	if rdns != "" {
-		r := newResolver(rdns, tnet.DialContext)
+		r := newResolver(rdns, stackDial)
 		go r.warm()
 		dial = r.dial
 		st.DNS = []string{rdns}
@@ -1080,7 +1297,13 @@ wait:
 	}
 	go serveSocks(ls, dial)
 	writeState(st)
-	<-cl.exited
+	select {
+	case <-cl.exited:
+	case <-placeless:
+		cl.stop()
+		ls.Close()
+		return fail("Сервер не принял " + thisDevice)
+	}
 	ls.Close()
 	return fail("Клиент завершился")
 }
@@ -1094,8 +1317,35 @@ type clientRun struct {
 	// (VK_TOKEN_NEEDED). Said once each.
 	serverGone, tokenNeeded chan struct{}
 	gone                    atomic.Bool
+	refusal, token          atomic.Bool // «С сервера» refused the password; the 2.6 core asked for a VK token
+	log                     int64       // where this client's part of the log begins
 	proc                    *os.Process
 	stdin                   io.WriteCloser
+}
+
+// note: what turnedAway goes by. A stream that is let in ends an earlier refusal or call for a token (one stream asked while the
+// others carried, or the network was away after a sleep): a client that ends hours later did not end on it
+func (cl *clientRun) note(l string, noPlace bool) {
+	switch {
+	case strings.Contains(l, "[READY]"):
+		cl.refusal.Store(false)
+		cl.token.Store(false)
+	case noPlace || strings.Contains(l, "отказ denied"):
+		cl.refusal.Store(true)
+	case strings.Contains(l, "VK_TOKEN_NEEDED"):
+		cl.token.Store(true)
+	}
+}
+
+// turnedAway: it ended on what a new start cannot change: VK refused the saved sign-in or wants something of its owner, or the
+// server refused the password
+func (cl *clientRun) turnedAway() bool {
+	b, _ := readFile(logPath)
+	if cl.log <= int64(len(b)) {
+		b = b[cl.log:]
+	}
+	_, err := loadToken()
+	return cl.refusal.Load() || cl.token.Load() && err == nil || vkHint(string(b)) != ""
 }
 
 // stop: as the app stops it — STOP on its stdin makes it leave its VK call and release its TURN relays (a killed one
@@ -1113,17 +1363,6 @@ func (cl *clientRun) stop() {
 	}
 }
 
-// clientExes: every client this folder holds, for the kill switch
-func clientExes() []string {
-	var out []string
-	for _, n := range []string{"client-2.6.0.exe", "client-2.1.9.exe", "client-2.0.0.exe"} {
-		if p := filepath.Join(exeDir, n); fileExists(p) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
@@ -1132,33 +1371,33 @@ func fileExists(p string) bool {
 func clientFor(line string) string {
 	switch line {
 	case "2.5":
-		return "client-2.6.0.exe"
+		return "client-2.6.1" + exe
 	case "2.0":
-		return "client-2.0.0.exe"
+		return "client-2.0.0" + exe
 	}
-	return "client-2.1.9.exe"
+	return "client-2.1.9" + exe
 }
 
 // otherRefusal: what a client logs when the server of the other readable version refuses it — the 2.1.9 client at a
 // 2.0 server, the 2.0.0 client at a 2.1 server
 var otherRefusal = map[string]string{"2.1": "доступ запрещён (invalid_worker)", "2.0": "доступ запрещён (protocol_mismatch)"}
 
-// startClient: the client in the job (it goes when this process goes), its output into the log, watched for the
+// startClient: the client, held so that it goes when this process goes (holdClient), its output into the log, watched for the
 // UDP port it listens on and the tunnel IP, for refusal (when not empty), «С сервера» getting no calls and the 2.6
 // core's call for a VK token. boot (the VK token, or «С сервера»'s empty logins) goes in as the first line on its stdin,
 // through a pipe — never in an argument; the pipe stays open for STOP (stop).
-func startClient(path string, args []string, password string, boot string, refusal string) (*clientRun, error) {
+// commands follow on that stdin; line, when given, takes the core's events out of the log (tracker.line).
+func startClient(path string, args, environ []string, boot string, commands <-chan string, line func(string) bool, refusal string) (*clientRun, error) {
 	logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	job, err := killOnClose()
-	if err != nil {
-		return nil, fmt.Errorf("Объект задания: %v", err)
-	}
 	cmd := exec.Command(path, args...)
-	cmd.Env = append(os.Environ(), "CSQTT_PASSWORD="+password)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.Env = append(os.Environ(), environ...)
+	started, err := holdClient(cmd)
+	if err != nil {
+		return nil, err
+	}
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	stdin, err := cmd.StdinPipe()
@@ -1168,13 +1407,23 @@ func startClient(path string, args []string, password string, boot string, refus
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("Не удалось запустить %s: %v", filepath.Base(path), err)
 	}
-	go io.WriteString(stdin, boot)
-	if h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid)); err == nil {
-		windows.AssignProcessToJobObject(job, h)
-		windows.CloseHandle(h)
-	}
+	started()
 	cl := &clientRun{found: make(chan [3]string, 1), exited: make(chan struct{}), refused: make(chan struct{}, 1), denied: make(chan struct{}, 1),
 		serverGone: make(chan struct{}, 1), tokenNeeded: make(chan struct{}, 1), proc: cmd.Process, stdin: stdin}
+	if i, err := logf.Stat(); err == nil {
+		cl.log = i.Size()
+	}
+	go func() {
+		io.WriteString(stdin, boot)
+		for {
+			select {
+			case l := <-commands:
+				io.WriteString(stdin, l+"\n")
+			case <-cl.exited:
+				return
+			}
+		}
+	}()
 	go func() {
 		cmd.Wait()
 		fmt.Fprintf(pw, "клиент завершился, код %d\n", cmd.ProcessState.ExitCode())
@@ -1183,29 +1432,37 @@ func startClient(path string, args []string, password string, boot string, refus
 	}()
 	go func() {
 		var cport string
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 1<<16), 1<<20)
-		sent, deniedSent, goneSent, needSent, pwRefused := false, false, false, false, false
-		for sc.Scan() {
-			l := sc.Text()
+		given := ""
+		deniedSent, goneSent, needSent, pwRefused := false, false, false, false
+		eachLine(pr, func(l string) {
+			if line != nil && line(l) {
+				return
+			}
 			logf.WriteString(l + "\n")
+			noPlace := line != nil && refusedDevice(l) != "" // the tracker's to say: no other way, and not the password
 			if m := rePort.FindStringSubmatch(l); m != nil && cport == "" {
 				cport = m[1]
 			}
-			if m := reTIP.FindStringSubmatch(l); m != nil && !sent && cport != "" {
+			// a server started again can give another address to a client that ran on: said each time it changes
+			if m := reTIP.FindStringSubmatch(l); m != nil && m[1]+m[2] != given && cport != "" {
+				given = m[1] + m[2]
+				select {
+				case <-cl.found: // the last one, which nobody took
+				default:
+				}
 				cl.found <- [3]string{cport, m[1], m[2]}
-				sent = true
 			}
 			if refusal != "" && strings.Contains(l, refusal) {
 				refusal = ""
 				cl.refused <- struct{}{}
-			} else if strings.Contains(l, "FATAL_AUTH") && !deniedSent { // the switch, if it comes, resets the daemon's timer
+			} else if strings.Contains(l, "FATAL_AUTH") && !deniedSent && !noPlace { // the switch, if it comes, resets the daemon's timer
 				deniedSent = true
 				cl.denied <- struct{}{}
 			}
 			// «С сервера» refused the password itself («отказ denied»): no way to the server works, and the 2.6 app stops
 			// too — no fallback; the client ends, and up shows why
-			if strings.Contains(l, "отказ denied") {
+			cl.note(l, noPlace)
+			if noPlace || strings.Contains(l, "отказ denied") {
 				pwRefused = true
 			}
 			if !goneSent && !pwRefused && reServerGone.MatchString(l) {
@@ -1217,7 +1474,7 @@ func startClient(path string, args []string, password string, boot string, refus
 				needSent = true
 				cl.tokenNeeded <- struct{}{}
 			}
-		}
+		})
 	}()
 	return cl, nil
 }

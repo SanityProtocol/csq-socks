@@ -22,7 +22,7 @@ diff -ruN a/rust-client/auth.rs b/rust-client/auth.rs
          .build()
          .context("failed to initialize HTTP client")?;
 diff -ruN a/rust-client/bind.rs b/rust-client/bind.rs
---- /dev/null
+--- a/rust-client/bind.rs
 +++ b/rust-client/bind.rs
 @@ -0,0 +1,41 @@
 +//! csq-socks tun on Windows: `--bind-ip` binds every socket that has to leave by the physical network (VK, TURN,
@@ -69,7 +69,7 @@ diff -ruN a/rust-client/bind.rs b/rust-client/bind.rs
 diff -ruN a/rust-client/direct_relay.rs b/rust-client/direct_relay.rs
 --- a/rust-client/direct_relay.rs
 +++ b/rust-client/direct_relay.rs
-@@ -370,7 +370,7 @@
+@@ -374,7 +374,7 @@
                      tokio::spawn(async move {
                          let connect_res = tokio::time::timeout(
                              Duration::from_secs(5),
@@ -78,7 +78,7 @@ diff -ruN a/rust-client/direct_relay.rs b/rust-client/direct_relay.rs
                          )
                          .await;
  
-@@ -754,11 +754,7 @@
+@@ -758,11 +758,7 @@
          let sock = if let Some(s) = existing_sock {
              s
          } else {
@@ -91,7 +91,7 @@ diff -ruN a/rust-client/direct_relay.rs b/rust-client/direct_relay.rs
              let Ok(new_sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
                  return false;
              };
-@@ -891,7 +887,7 @@
+@@ -895,7 +891,7 @@
  
          tokio::spawn(async move {
              let _permit = permit;
@@ -112,27 +112,39 @@ diff -ruN a/rust-client/dns.rs b/rust-client/dns.rs
          .await
          .context("создание UDP-сокета DNS")?;
      socket
+diff -ruN a/rust-client/dns_ask.rs b/rust-client/dns_ask.rs
+--- a/rust-client/dns_ask.rs
++++ b/rust-client/dns_ask.rs
+@@ -127,7 +127,7 @@
+ }
+ 
+ async fn over_tcp(resolver: SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<String>> {
+-    let mut stream = tokio::net::TcpStream::connect(resolver).await?;
++    let mut stream = crate::bind::tcp_connect(resolver).await?;
+     let mut framed = (packet.len() as u16).to_be_bytes().to_vec();
+     framed.extend_from_slice(packet);
+     stream.write_all(&framed).await?;
 diff -ruN a/rust-client/main.rs b/rust-client/main.rs
 --- a/rust-client/main.rs
 +++ b/rust-client/main.rs
-@@ -1,6 +1,7 @@
- #![allow(linker_messages)]
- 
+@@ -4,6 +4,7 @@
+ #[cfg(test)]
+ mod adb_tests;
  mod auth;
 +mod bind;
  #[path = "../shared/call_shape.rs"]
  mod call_shape;
  #[path = "../shared/ice.rs"]
-@@ -176,6 +177,8 @@
+@@ -193,6 +194,8 @@
      salt: String,
      #[arg(long, default_value = "")]
      tun_uds: String,
 +    #[arg(long = "bind-ip", default_value = "")]
 +    bind_ip: String,
-     #[arg(long, default_value_t = false)]
-     validate_vk_hashes: bool,
-     /// Card p3-ping-light: one press of «Пинг» (ping.rs) — the rows on stdin, a `PING` event each, no session
-@@ -227,6 +230,15 @@
+     /// Card p3-share-path («Раздать VPN»): the socket the app hands the share tun over, beside the VPN's (share.rs)
+     #[arg(long, default_value = "")]
+     share_uds: String,
+@@ -254,6 +257,15 @@
          }
      }));
      let mut arguments = Arguments::parse_from(normalized_arguments());
@@ -151,15 +163,15 @@ diff -ruN a/rust-client/main.rs b/rust-client/main.rs
 diff -ruN a/rust-client/server_logins.rs b/rust-client/server_logins.rs
 --- a/rust-client/server_logins.rs
 +++ b/rust-client/server_logins.rs
-@@ -238,7 +238,7 @@
- /// gap drawn from 1–2 s as a request of its own of the same ask (no two alike: the review's F2), the sealed answer's
- /// parts collected, for at most `timeout`. A timeout is the server being unreachable from this network.
- pub async fn request(peer: SocketAddr, password: &str, device: Option<u128>, streams: u32, timeout: Duration) -> Result<Logins> {
+@@ -260,7 +260,7 @@
+ 
+ /// A socket of one try of the direct request.
+ async fn try_socket(peer: SocketAddr) -> Result<tokio::net::UdpSocket> {
 -    let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
 +    let bind = crate::bind::local_for(&peer);
      let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
      socket.connect(peer).await.context("адрес сервера")?;
-     let keys = Keys::of(password);
+     Ok(socket)
 diff -ruN a/rust-client/turn.rs b/rust-client/turn.rs
 --- a/rust-client/turn.rs
 +++ b/rust-client/turn.rs
@@ -179,15 +191,7 @@ diff -ruN a/rust-client/turn.rs b/rust-client/turn.rs
 diff -ruN a/rust-client/turn_stream.rs b/rust-client/turn_stream.rs
 --- a/rust-client/turn_stream.rs
 +++ b/rust-client/turn_stream.rs
-@@ -12,7 +12,6 @@
- };
- use tokio::{
-     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf},
--    net::TcpStream,
-     sync::{mpsc, watch},
-     time::{Duration, timeout},
- };
-@@ -59,7 +58,7 @@
+@@ -59,7 +59,7 @@
      TurnStreamReader,
      TurnStreamWriteFailure,
  )> {
@@ -210,7 +214,7 @@ diff -ruN a/rust-client/vk_account.rs b/rust-client/vk_account.rs
 diff -ruN a/rust-client/vk_guest.rs b/rust-client/vk_guest.rs
 --- a/rust-client/vk_guest.rs
 +++ b/rust-client/vk_guest.rs
-@@ -133,7 +133,7 @@
+@@ -135,7 +135,7 @@
              let user_agent = self.dion_web().await?.0.user_agent().to_owned();
              let (host, path) = crate::dion::ws_host(url).context("адрес websocket не Dion")?;
              let address = crate::dns::resolve_socket(&format!("{host}:443")).await?;
@@ -219,3 +223,16 @@ diff -ruN a/rust-client/vk_guest.rs b/rust-client/vk_guest.rs
                  .await
                  .context("websocket Dion: соединение не установлено")??;
              let name = turn_rustls::pki_types::ServerName::try_from(host.to_owned()).context("имя сервера Dion")?;
+diff -ruN a/shared/dns_question.rs b/shared/dns_question.rs
+--- a/shared/dns_question.rs
++++ b/shared/dns_question.rs
+@@ -218,8 +218,7 @@
+ 
+ /// `packet` sent to `resolver` and its response to the question `id`; waits for as long as it is let.
+ pub async fn over_udp(resolver: std::net::SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<u8>> {
+-    let any: std::net::IpAddr = if resolver.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+-    let socket = tokio::net::UdpSocket::bind((any, 0)).await?;
++    let socket = tokio::net::UdpSocket::bind(crate::bind::local_for(&resolver)).await?;
+     socket.connect(resolver).await?;
+     socket.send(packet).await?;
+     let mut buffer = [0u8; 2048];

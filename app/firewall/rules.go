@@ -258,6 +258,63 @@ func permitLAN(session uintptr, baseObjects *baseObjects, weight uint8) error {
 	return nil
 }
 
+// blockLANOut: the owner's «локальная сеть: через туннель» (csq-socks) — nothing here opens a connection into the local network over
+// luids, the links of this computer that lead there. permitLAN still lets the network in, and an accepted connection's answers with it.
+// The heap copy, as lanV4: a condition carries its value's address as a uintptr.
+var lanLUIDs []uint64
+
+func blockLANOut(session uintptr, baseObjects *baseObjects, weight uint8, luids []uint64) error {
+	lanLUIDs = append([]uint64(nil), luids...)
+	filterID := uint64(0)
+	for i := range lanLUIDs {
+		on := wtFwpmFilterCondition0{
+			fieldKey:       cFWPM_CONDITION_IP_LOCAL_INTERFACE,
+			matchType:      cFWP_MATCH_EQUAL,
+			conditionValue: wtFwpConditionValue0{_type: cFWP_UINT64, value: uintptr(unsafe.Pointer(&lanLUIDs[i]))},
+		}
+		v4 := []wtFwpmFilterCondition0{on}
+		for j := range lanV4[:4] { // its machines; multicast and broadcast keep the network up
+			v4 = append(v4, wtFwpmFilterCondition0{
+				fieldKey:       cFWPM_CONDITION_IP_REMOTE_ADDRESS,
+				matchType:      cFWP_MATCH_EQUAL,
+				conditionValue: wtFwpConditionValue0{_type: cFWP_V4_ADDR_MASK, value: uintptr(unsafe.Pointer(&lanV4[j]))},
+			})
+		}
+		v6 := []wtFwpmFilterCondition0{on, {
+			fieldKey:       cFWPM_CONDITION_IP_REMOTE_ADDRESS,
+			matchType:      cFWP_MATCH_EQUAL,
+			conditionValue: wtFwpConditionValue0{_type: cFWP_V6_ADDR_MASK, value: uintptr(unsafe.Pointer(&lanV6))},
+		}}
+		for _, l := range []struct {
+			name  string
+			layer windows.GUID
+			conds []wtFwpmFilterCondition0
+		}{
+			{"Block own connections to the LAN (IPv4)", cFWPM_LAYER_ALE_AUTH_CONNECT_V4, v4},
+			{"Block own connections to the LAN (IPv6)", cFWPM_LAYER_ALE_AUTH_CONNECT_V6, v6},
+		} {
+			displayData, err := createWtFwpmDisplayData0(l.name, "")
+			if err != nil {
+				return wrapErr(err)
+			}
+			filter := wtFwpmFilter0{
+				displayData:         *displayData,
+				providerKey:         &baseObjects.provider,
+				layerKey:            l.layer,
+				subLayerKey:         baseObjects.filters,
+				weight:              filterWeight(weight),
+				numFilterConditions: uint32(len(l.conds)),
+				filterCondition:     &l.conds[0],
+				action:              wtFwpmAction0{_type: cFWP_ACTION_BLOCK},
+			}
+			if err := fwpmFilterAdd0(session, &filter, 0, &filterID); err != nil {
+				return wrapErr(err)
+			}
+		}
+	}
+	return nil
+}
+
 func permitLoopback(session uintptr, baseObjects *baseObjects, weight uint8) error {
 	condition := wtFwpmFilterCondition0{
 		fieldKey:  cFWPM_CONDITION_FLAGS,

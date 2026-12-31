@@ -1,0 +1,207 @@
+diff -ruN a/rust-client/auth.rs b/rust-client/auth.rs
+--- a/rust-client/auth.rs
++++ b/rust-client/auth.rs
+@@ -556,7 +556,8 @@
+         .timeout(Duration::from_secs(20))
+         .cookie_provider(cookie_jar)
+         .redirect(primp::redirect::Policy::limited(10))
+-        .dns_resolver(dns::global());
++        .dns_resolver(dns::global())
++        .interface(crate::bind::name());
+     if captcha_order {
+         let pseudo = PseudoOrder::builder()
+             .push(PseudoId::Method)
+diff -ruN a/rust-client/bind.rs b/rust-client/bind.rs
+--- a/rust-client/bind.rs
++++ b/rust-client/bind.rs
+@@ -0,0 +1,49 @@
++//! csq-socks tun on macOS: `--bind-if` ties every socket that has to leave by the physical network (VK, TURN,
++//! DNS) to that interface (IP_BOUND_IF, IPV6_BOUND_IF): its packets go out there, past the tunnel's routes.
++//! Unset, nothing changes.
++use socket2::SockRef;
++use std::{io, net::SocketAddr, num::NonZeroU32, sync::OnceLock};
++use tokio::net::UdpSocket;
++
++static BIND_IF: OnceLock<(String, NonZeroU32)> = OnceLock::new();
++
++pub fn set(name: &str) -> io::Result<()> {
++    let text = std::ffi::CString::new(name)?;
++    // SAFETY: a C string that lives through the call
++    let index = NonZeroU32::new(unsafe { libc::if_nametoindex(text.as_ptr()) }).ok_or_else(io::Error::last_os_error)?;
++    let _ = BIND_IF.set((name.to_owned(), index));
++    Ok(())
++}
++
++pub fn name() -> Option<&'static str> {
++    BIND_IF.get().map(|(name, _)| name.as_str())
++}
++
++fn tie(socket: SockRef<'_>, v4: bool) -> io::Result<()> {
++    match BIND_IF.get() {
++        Some((_, index)) if v4 => socket.bind_device_by_index_v4(Some(*index)),
++        Some((_, index)) => socket.bind_device_by_index_v6(Some(*index)),
++        None => Ok(()),
++    }
++}
++
++/// A UDP socket for packets to `peer`'s family.
++pub async fn udp(peer: &SocketAddr) -> io::Result<UdpSocket> {
++    let any = if peer.is_ipv4() { SocketAddr::from(([0, 0, 0, 0], 0)) } else { SocketAddr::from(([0u16; 8], 0)) };
++    let socket = UdpSocket::bind(any).await?;
++    tie(SockRef::from(&socket), peer.is_ipv4())?;
++    Ok(socket)
++}
++
++pub async fn udp_v4() -> io::Result<UdpSocket> {
++    udp(&SocketAddr::from(([0, 0, 0, 0], 0))).await
++}
++
++/// macOS refuses a packet (ENOBUFS) while the interface's queue is full, where Linux waits or drops it: it is lost, as any may be
++/// on the way, and is no reason to end the stream.
++pub fn lost_if_full(sent: io::Result<usize>) -> io::Result<usize> {
++    match sent {
++        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => Ok(0),
++        sent => sent,
++    }
++}
+diff -ruN a/rust-client/dns.rs b/rust-client/dns.rs
+--- a/rust-client/dns.rs
++++ b/rust-client/dns.rs
+@@ -123,7 +123,7 @@
+     query: Vec<u8>,
+     query_id: u16,
+ ) -> Result<Vec<IpAddr>> {
+-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
++    let socket = crate::bind::udp_v4()
+         .await
+         .context("создание UDP-сокета DNS")?;
+     socket
+diff -ruN a/rust-client/main.rs b/rust-client/main.rs
+--- a/rust-client/main.rs
++++ b/rust-client/main.rs
+@@ -4,6 +4,7 @@
+ #![allow(linker_messages)]
+ 
+ mod auth;
++mod bind;
+ mod captcha;
+ mod captcha_slider;
+ mod dispatcher;
+@@ -100,6 +101,8 @@
+     salt: String,
+     #[arg(long, default_value = "")]
+     tun_uds: String,
++    #[arg(long = "bind-if", default_value = "")]
++    bind_if: String,
+     #[arg(long, default_value_t = false)]
+     validate_vk_hashes: bool,
+ }
+@@ -127,6 +130,12 @@
+ 
+ async fn run() -> Result<()> {
+     let arguments = Arguments::parse_from(normalized_arguments());
++    if !arguments.bind_if.is_empty()
++        && let Err(error) = crate::bind::set(&arguments.bind_if)
++    {
++        eprintln!("--bind-if {}: {error}", arguments.bind_if);
++        std::process::exit(2);
++    }
+     if arguments.validate_vk_hashes {
+         return run_vk_hash_validation(&arguments).await;
+     }
+diff -ruN a/rust-client/tun.rs b/rust-client/tun.rs
+--- a/rust-client/tun.rs
++++ b/rust-client/tun.rs
+@@ -5,12 +5,12 @@
+ use std::fs::File;
+ use tokio_util::sync::CancellationToken;
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "macos")))]
+ pub async fn receive_fd(name: String, cancel: CancellationToken) -> Result<File> {
+     tokio::task::spawn_blocking(move || receive_fd_blocking(&name, &cancel)).await?
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "macos")))]
+ fn receive_fd_blocking(name: &str, cancel: &CancellationToken) -> Result<File> {
+     use nix::{
+         cmsg_space,
+@@ -97,7 +97,7 @@
+     }
+ }
+ 
+-#[cfg(not(unix))]
++#[cfg(any(not(unix), target_os = "macos"))]
+ pub async fn receive_fd(_name: String, _cancel: CancellationToken) -> Result<File> {
+     bail!("TUN FD transport is available only on Android and Unix")
+ }
+diff -ruN a/rust-client/turn.rs b/rust-client/turn.rs
+--- a/rust-client/turn.rs
++++ b/rust-client/turn.rs
+@@ -226,12 +226,7 @@
+             bail!("TURN password превышает 512 байт");
+         }
+         let server = dns::resolve_socket(turn_address).await?;
+-        let bind = if server.is_ipv4() {
+-            SocketAddr::from(([0, 0, 0, 0], 0))
+-        } else {
+-            SocketAddr::from(([0u16; 8], 0))
+-        };
+-        let socket = Arc::new(UdpSocket::bind(bind).await.context("TURN UDP bind")?);
++        let socket = Arc::new(crate::bind::udp(&server).await.context("TURN UDP bind")?);
+         configure_udp_socket_buffers(&socket);
+         socket
+             .connect(server)
+@@ -378,9 +373,7 @@
+             bail!("TURN ChannelBind обязателен");
+         }
+         encode_channel_data(packet, channel)?;
+-        self.socket
+-            .send(packet.as_slice())
+-            .await
++        crate::bind::lost_if_full(self.socket.send(packet.as_slice()).await)
+             .context("TURN UDP send")?;
+         if duplicate {
+             let _ = self.socket.try_send(packet.as_slice());
+@@ -820,9 +813,7 @@
+         if destination != server {
+             bail!("TURN core attempted control send to unexpected destination {destination}");
+         }
+-        socket
+-            .send(&control[..length])
+-            .await
++        crate::bind::lost_if_full(socket.send(&control[..length]).await)
+             .context("TURN control UDP send")?;
+         shared.control_sent.store(true, Ordering::Release);
+     }
+diff -ruN a/rust-client/vendor/primp/src/lib.rs b/rust-client/vendor/primp/src/lib.rs
+--- a/rust-client/vendor/primp/src/lib.rs
++++ b/rust-client/vendor/primp/src/lib.rs
+@@ -381,6 +381,15 @@
+         self
+     }
+ 
++    /// csq-socks on macOS: tie every connection to this network interface.
++    #[cfg(target_os = "macos")]
++    pub fn interface(mut self, name: Option<&str>) -> Self {
++        if let Some(name) = name {
++            self.inner = self.inner.interface(name);
++        }
++        self
++    }
++
+     /// Bind to a local IP Address.
+     pub fn local_address<T>(mut self, addr: T) -> Self
+     where
+diff -ruN a/rust-client/vk_js_calls.rs b/rust-client/vk_js_calls.rs
+--- a/rust-client/vk_js_calls.rs
++++ b/rust-client/vk_js_calls.rs
+@@ -75,6 +75,7 @@
+         .connect_timeout(Duration::from_secs(8))
+         .redirect(primp::redirect::Policy::limited(5))
+         .dns_resolver(crate::dns::global())
++        .interface(crate::bind::name())
+         .build()
+         .context("инициализация браузерного HTTP-клиента")?;
+     let access_token = bootstrap.token;

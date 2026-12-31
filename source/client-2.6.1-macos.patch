@@ -1,0 +1,410 @@
+diff -ruN a/rust-client/auth.rs b/rust-client/auth.rs
+--- a/rust-client/auth.rs
++++ b/rust-client/auth.rs
+@@ -644,7 +644,8 @@
+         .timeout(Duration::from_secs(20))
+         .cookie_provider(cookie_jar)
+         .redirect(primp::redirect::Policy::limited(10))
+-        .dns_resolver(dns::global());
++        .dns_resolver(dns::global())
++        .interface(crate::bind::name());
+     crate::vk_web::Web::new(builder, &crate::profiles::accept_language())
+ }
+ 
+@@ -659,7 +660,8 @@
+         .timeout(Duration::from_secs(20))
+         .cookie_provider(cookie_jar)
+         .redirect(primp::redirect::Policy::limited(10))
+-        .dns_resolver(dns::global());
++        .dns_resolver(dns::global())
++        .interface(crate::bind::name());
+     let mut client = builder
+         .build()
+         .context("failed to initialize HTTP client")?;
+diff -ruN a/rust-client/bind.rs b/rust-client/bind.rs
+--- a/rust-client/bind.rs
++++ b/rust-client/bind.rs
+@@ -0,0 +1,55 @@
++//! csq-socks tun on macOS: `--bind-if` ties every socket that has to leave by the physical network (VK, TURN, DNS,
++//! direct traffic) to that interface (IP_BOUND_IF, IPV6_BOUND_IF): its packets go out there, past the tunnel's routes.
++//! Unset, nothing changes.
++use socket2::SockRef;
++use std::{io, net::SocketAddr, num::NonZeroU32, sync::OnceLock};
++use tokio::net::{TcpSocket, TcpStream, UdpSocket};
++
++static BIND_IF: OnceLock<(String, NonZeroU32)> = OnceLock::new();
++
++pub fn set(name: &str) -> io::Result<()> {
++    let text = std::ffi::CString::new(name)?;
++    // SAFETY: a C string that lives through the call
++    let index = NonZeroU32::new(unsafe { libc::if_nametoindex(text.as_ptr()) }).ok_or_else(io::Error::last_os_error)?;
++    let _ = BIND_IF.set((name.to_owned(), index));
++    Ok(())
++}
++
++pub fn name() -> Option<&'static str> {
++    BIND_IF.get().map(|(name, _)| name.as_str())
++}
++
++fn tie(socket: SockRef<'_>, v4: bool) -> io::Result<()> {
++    match BIND_IF.get() {
++        Some((_, index)) if v4 => socket.bind_device_by_index_v4(Some(*index)),
++        Some((_, index)) => socket.bind_device_by_index_v6(Some(*index)),
++        None => Ok(()),
++    }
++}
++
++/// A UDP socket for packets to `peer`'s family.
++pub async fn udp(peer: &SocketAddr) -> io::Result<UdpSocket> {
++    let any = if peer.is_ipv4() { SocketAddr::from(([0, 0, 0, 0], 0)) } else { SocketAddr::from(([0u16; 8], 0)) };
++    let socket = UdpSocket::bind(any).await?;
++    tie(SockRef::from(&socket), peer.is_ipv4())?;
++    Ok(socket)
++}
++
++pub async fn udp_v4() -> io::Result<UdpSocket> {
++    udp(&SocketAddr::from(([0, 0, 0, 0], 0))).await
++}
++
++pub async fn tcp_connect(server: SocketAddr) -> io::Result<TcpStream> {
++    let socket = if server.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
++    tie(SockRef::from(&socket), server.is_ipv4())?;
++    socket.connect(server).await
++}
++
++/// macOS refuses a packet (ENOBUFS) while the interface's queue is full, where Linux waits or drops it: it is lost, as any may be
++/// on the way, and is no reason to end the stream.
++pub fn lost_if_full(sent: io::Result<usize>) -> io::Result<usize> {
++    match sent {
++        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => Ok(0),
++        sent => sent,
++    }
++}
+diff -ruN a/rust-client/clock.rs b/rust-client/clock.rs
+--- a/rust-client/clock.rs
++++ b/rust-client/clock.rs
+@@ -53,7 +53,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+ fn clock(id: libc::clockid_t) -> Duration {
+     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+     // SAFETY: `time` is a valid timespec for the call to fill; both clocks exist on every kernel the app runs on
+@@ -64,16 +64,19 @@
+ }
+ 
+ /// The clock the relay's deadlines are kept on: the one that counts the phone's sleep.
++#[cfg(target_os = "macos")]
++const RELAY_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
++
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ const RELAY_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+ fn boot_time() -> Duration {
+     clock(RELAY_CLOCK)
+ }
+ 
+ /// Elsewhere (a desktop build of the core) nothing sleeps under the tunnel: the monotonic clock.
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+ fn boot_time() -> Duration {
+     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+     START.get_or_init(std::time::Instant::now).elapsed()
+@@ -141,10 +144,14 @@
+ }
+ 
+ /// Sees the phone's sleeps for the process: [`sleeps`] moves and `slept` is called with each one's length.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+ pub(crate) async fn watch_sleep(slept: impl Fn(Duration)) {
+     // all the time the phone has slept so far: what the boot clock counted and the monotonic one did not
+-    let asleep = || boot_time().saturating_sub(clock(libc::CLOCK_MONOTONIC));
++    #[cfg(target_os = "macos")]
++    let awake = libc::CLOCK_UPTIME_RAW;
++    #[cfg(not(target_os = "macos"))]
++    let awake = libc::CLOCK_MONOTONIC;
++    let asleep = || boot_time().saturating_sub(clock(awake));
+     watch(SLEEP_SEEN, asleep, slept).await;
+ }
+ 
+@@ -218,7 +225,21 @@
+     tokio::io::unix::AsyncFd::with_interest(timer, tokio::io::Interest::READABLE)
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++/// macOS: tokio's timer stands still in the Mac's sleep and fires within a period of its wake.
++#[cfg(target_os = "macos")]
++async fn watch(period: Duration, asleep: impl Fn() -> Duration, slept: impl Fn(Duration)) {
++    let sleeps = sleeps_seen();
++    let mut naps = Naps::new(asleep());
++    loop {
++        tokio::time::sleep(period).await;
++        if let Some(gap) = naps.tick(asleep()) {
++            slept(gap);
++            sleeps.send_modify(|count| *count += 1);
++        }
++    }
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+ pub(crate) async fn watch_sleep(_slept: impl Fn(Duration)) {}
+ 
+ #[cfg(test)]
+diff -ruN a/rust-client/direct_relay.rs b/rust-client/direct_relay.rs
+--- a/rust-client/direct_relay.rs
++++ b/rust-client/direct_relay.rs
+@@ -374,7 +374,7 @@
+                     tokio::spawn(async move {
+                         let connect_res = tokio::time::timeout(
+                             Duration::from_secs(5),
+-                            tokio::net::TcpStream::connect(remote_addr),
++                            crate::bind::tcp_connect(remote_addr),
+                         )
+                         .await;
+ 
+@@ -758,12 +758,7 @@
+         let sock = if let Some(s) = existing_sock {
+             s
+         } else {
+-            let bind_addr = if dst_addr.is_ipv6() {
+-                "[::]:0"
+-            } else {
+-                "0.0.0.0:0"
+-            };
+-            let Ok(new_sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
++            let Ok(new_sock) = crate::bind::udp(&dst_addr).await else {
+                 return false;
+             };
+             let socket_ref = socket2::SockRef::from(&new_sock);
+@@ -895,7 +890,7 @@
+ 
+         tokio::spawn(async move {
+             let _permit = permit;
+-            let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
++            let socket = match crate::bind::udp_v4().await {
+                 Ok(s) => s,
+                 Err(_) => return,
+             };
+diff -ruN a/rust-client/dispatcher.rs b/rust-client/dispatcher.rs
+--- a/rust-client/dispatcher.rs
++++ b/rust-client/dispatcher.rs
+@@ -1875,7 +1875,7 @@
+                     // EBADFD: the system removed the share tun, which wakes a writer's write and not a waiting reader
+                     Err(error)
+                         if is_dead_tun_error(&error)
+-                            || (shared && error.raw_os_error() == Some(libc::EBADFD)) =>
++                            || (shared && error.raw_os_error() == Some(libc::EBADF)) =>
+                     {
+                         crate::log_error!("[TUN] Запись TUN: дескриптор мёртв: {error}");
+                         return;
+diff -ruN a/rust-client/dns.rs b/rust-client/dns.rs
+--- a/rust-client/dns.rs
++++ b/rust-client/dns.rs
+@@ -9,7 +9,7 @@
+     },
+     time::{Duration, Instant},
+ };
+-use tokio::{net::UdpSocket, time::timeout};
++use tokio::time::timeout;
+ 
+ const YANDEX_DNS_SERVERS: [SocketAddr; 2] = [
+     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8)), 53),
+@@ -309,7 +309,7 @@
+ }
+ 
+ async fn query_dns_server(server: SocketAddr, query: Vec<u8>, query_id: u16) -> Result<DnsAnswer> {
+-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
++    let socket = crate::bind::udp_v4()
+         .await
+         .context("создание UDP-сокета DNS")?;
+     socket
+diff -ruN a/rust-client/dns_ask.rs b/rust-client/dns_ask.rs
+--- a/rust-client/dns_ask.rs
++++ b/rust-client/dns_ask.rs
+@@ -127,7 +127,7 @@
+ }
+ 
+ async fn over_tcp(resolver: SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<String>> {
+-    let mut stream = tokio::net::TcpStream::connect(resolver).await?;
++    let mut stream = crate::bind::tcp_connect(resolver).await?;
+     let mut framed = (packet.len() as u16).to_be_bytes().to_vec();
+     framed.extend_from_slice(packet);
+     stream.write_all(&framed).await?;
+diff -ruN a/rust-client/main.rs b/rust-client/main.rs
+--- a/rust-client/main.rs
++++ b/rust-client/main.rs
+@@ -4,6 +4,7 @@
+ #[cfg(test)]
+ mod adb_tests;
+ mod auth;
++mod bind;
+ #[path = "../shared/call_shape.rs"]
+ mod call_shape;
+ #[path = "../shared/ice.rs"]
+@@ -193,6 +194,8 @@
+     salt: String,
+     #[arg(long, default_value = "")]
+     tun_uds: String,
++    #[arg(long = "bind-if", default_value = "")]
++    bind_if: String,
+     /// Card p3-share-path («Раздать VPN»): the socket the app hands the share tun over, beside the VPN's (share.rs)
+     #[arg(long, default_value = "")]
+     share_uds: String,
+@@ -254,6 +257,12 @@
+         }
+     }));
+     let mut arguments = Arguments::parse_from(normalized_arguments());
++    if !arguments.bind_if.is_empty()
++        && let Err(error) = crate::bind::set(&arguments.bind_if)
++    {
++        eprintln!("--bind-if {}: {error}", arguments.bind_if);
++        std::process::exit(2);
++    }
+     arguments.vk = resolve_vk_hashes(
+         std::mem::take(&mut arguments.vk),
+         std::env::var(VK_HASHES_ENV).ok(),
+diff -ruN a/rust-client/server_logins.rs b/rust-client/server_logins.rs
+--- a/rust-client/server_logins.rs
++++ b/rust-client/server_logins.rs
+@@ -260,8 +260,7 @@
+ 
+ /// A socket of one try of the direct request.
+ async fn try_socket(peer: SocketAddr) -> Result<tokio::net::UdpSocket> {
+-    let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+-    let socket = tokio::net::UdpSocket::bind(bind).await.context("UDP-сокет запроса логинов")?;
++    let socket = crate::bind::udp(&peer).await.context("UDP-сокет запроса логинов")?;
+     socket.connect(peer).await.context("адрес сервера")?;
+     Ok(socket)
+ }
+diff -ruN a/rust-client/tun.rs b/rust-client/tun.rs
+--- a/rust-client/tun.rs
++++ b/rust-client/tun.rs
+@@ -43,6 +43,12 @@
+ 
+ #[cfg(unix)]
+ impl FdReceiver {
++    #[cfg(target_os = "macos")]
++    pub fn bind(_name: &str) -> Result<Self> {
++        bail!("no abstract unix sockets on macOS")
++    }
++
++    #[cfg(not(target_os = "macos"))]
+     pub fn bind(name: &str) -> Result<Self> {
+         use nix::errno::Errno;
+         use nix::sys::socket::{
+@@ -188,7 +194,7 @@
+                                     let _ = send(
+                                         connection.get_ref().as_raw_fd(),
+                                         &[1],
+-                                        MsgFlags::MSG_NOSIGNAL,
++                                        MsgFlags::empty(),
+                                     );
+                                     got_file = Some((file, data[..length].to_vec()));
+                                     break 'conn;
+diff -ruN a/rust-client/turn.rs b/rust-client/turn.rs
+--- a/rust-client/turn.rs
++++ b/rust-client/turn.rs
+@@ -947,12 +947,7 @@
+             let server = dns::resolve_socket(&authority).await?;
+             match endpoint.transport {
+                 TurnWireTransport::Udp => {
+-                    let bind = if server.is_ipv4() {
+-                        SocketAddr::from(([0, 0, 0, 0], 0))
+-                    } else {
+-                        SocketAddr::from(([0u16; 8], 0))
+-                    };
+-                    let socket = Arc::new(UdpSocket::bind(bind).await.context("TURN UDP bind")?);
++                    let socket = Arc::new(crate::bind::udp(&server).await.context("TURN UDP bind")?);
+                     configure_udp_socket_buffers(&socket);
+                     socket
+                         .connect(server)
+@@ -1461,9 +1456,7 @@
+         }
+         match outbound {
+             TurnOutbound::Udp(socket) => {
+-                socket
+-                    .send(&control[..length])
+-                    .await
++                crate::bind::lost_if_full(socket.send(&control[..length]).await)
+                     .context("TURN control UDP send")?;
+             }
+             TurnOutbound::Stream(writer) => writer.write_control(&control[..length]).await?,
+diff -ruN a/rust-client/turn_stream.rs b/rust-client/turn_stream.rs
+--- a/rust-client/turn_stream.rs
++++ b/rust-client/turn_stream.rs
+@@ -12,7 +12,6 @@
+ };
+ use tokio::{
+     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf},
+-    net::TcpStream,
+     sync::{mpsc, watch},
+     time::{Duration, timeout},
+ };
+@@ -59,7 +58,7 @@
+     TurnStreamReader,
+     TurnStreamWriteFailure,
+ )> {
+-    let socket = timeout(STREAM_CONNECT_TIMEOUT, TcpStream::connect(server))
++    let socket = timeout(STREAM_CONNECT_TIMEOUT, crate::bind::tcp_connect(server))
+         .await
+         .with_context(|| {
+             format!(
+diff -ruN a/rust-client/vendor/primp/src/lib.rs b/rust-client/vendor/primp/src/lib.rs
+--- a/rust-client/vendor/primp/src/lib.rs
++++ b/rust-client/vendor/primp/src/lib.rs
+@@ -406,6 +406,15 @@
+         self
+     }
+ 
++    /// csq-socks on macOS: tie every connection to this network interface.
++    #[cfg(target_os = "macos")]
++    pub fn interface(mut self, name: Option<&str>) -> Self {
++        if let Some(name) = name {
++            self.inner = self.inner.interface(name);
++        }
++        self
++    }
++
+     /// Bind to a local IP Address.
+     pub fn local_address<T>(mut self, addr: T) -> Self
+     where
+diff -ruN a/rust-client/vk_account.rs b/rust-client/vk_account.rs
+--- a/rust-client/vk_account.rs
++++ b/rust-client/vk_account.rs
+@@ -189,6 +189,7 @@
+             .connect_timeout(Duration::from_secs(8))
+             .redirect(primp::redirect::Policy::limited(5))
+             .dns_resolver(crate::dns::global())
++            .interface(crate::bind::name())
+     }
+ 
+     /// The Dion client and the browser its `d-*` headers name (card p3-dion).
+diff -ruN a/rust-client/vk_guest.rs b/rust-client/vk_guest.rs
+--- a/rust-client/vk_guest.rs
++++ b/rust-client/vk_guest.rs
+@@ -135,7 +135,7 @@
+             let user_agent = self.dion_web().await?.0.user_agent().to_owned();
+             let (host, path) = crate::dion::ws_host(url).context("адрес websocket не Dion")?;
+             let address = crate::dns::resolve_socket(&format!("{host}:443")).await?;
+-            let tcp = tokio::time::timeout(Duration::from_secs(8), tokio::net::TcpStream::connect(address))
++            let tcp = tokio::time::timeout(Duration::from_secs(8), crate::bind::tcp_connect(address))
+                 .await
+                 .context("websocket Dion: соединение не установлено")??;
+             let name = turn_rustls::pki_types::ServerName::try_from(host.to_owned()).context("имя сервера Dion")?;
+diff -ruN a/shared/dns_question.rs b/shared/dns_question.rs
+--- a/shared/dns_question.rs
++++ b/shared/dns_question.rs
+@@ -218,8 +218,7 @@
+ 
+ /// `packet` sent to `resolver` and its response to the question `id`; waits for as long as it is let.
+ pub async fn over_udp(resolver: std::net::SocketAddr, packet: &[u8], id: u16) -> std::io::Result<Vec<u8>> {
+-    let any: std::net::IpAddr = if resolver.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+-    let socket = tokio::net::UdpSocket::bind((any, 0)).await?;
++    let socket = crate::bind::udp(&resolver).await?;
+     socket.connect(resolver).await?;
+     socket.send(packet).await?;
+     let mut buffer = [0u8; 2048];

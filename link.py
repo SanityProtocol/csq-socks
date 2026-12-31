@@ -4,7 +4,8 @@
 #                        hashes, VK Teams and Dion links are not kept: the client makes its own call; calls = "server"
 #                        when a 2.6 server hands out its own VK calls, «С сервера»)
 #   link.py get FIELD  — read a JSON file on stdin (the connection, or vk.json), print one field
-#   link.py opts FLAG… — read the settings JSON on stdin (may be empty), apply `csq-socks set` flags, print the result
+#   link.py opts FLAG… — read the settings JSON on stdin (may be empty), apply `csq-socks set` flags, print the result;
+#                        csqs-socks (app/opts.go) reads the same file to plan a run
 #   link.py opt NAME   — read the settings JSON on stdin, print that setting (its default when unset); `opt all` = one line
 #   link.py setline L  — read the connection JSON on stdin, print it with line L (a readable link: 2.0 or 2.1)
 #   link.py token      — read a pasted VK token on stdin, print {token, user_id} for vk.json; an expiring one is refused
@@ -80,8 +81,8 @@ def reachable(host):
         return True   # a name
     return not (a.is_loopback or a.is_unspecified or a.is_link_local or any(a in n for n in PRIVATE))
 
-# csq-socks set -mtu N -dns X -port N -streams N (-X default = back to the default, -reset = all of them)
-DEFAULTS = {"mtu": 1500, "dns": "default", "port": 1089, "streams": 10}
+# csq-socks set -mtu N -dns X -port N -streams N -calls X -routes X (-X default = back to the default, -reset = all of them)
+DEFAULTS = {"mtu": 1500, "dns": "default", "port": 1089, "streams": 10, "calls": "default", "routes": "server"}
 RANGES = {"mtu": (576, 1500), "port": (1, 65535), "streams": (3, 100)}   # streams: the client clamps -n to 3..100
 DNS_FORMS = ("default, адрес IPv4 (1.1.1.1 или 1.1.1.1,8.8.8.8), tls://IP[:ПОРТ][#ИМЯ] (DoT) или https://адрес (DoH)."
              " Туннель передаёт только IPv4")
@@ -129,16 +130,24 @@ def opts(cur, args):
             cur = {}; i += 1; continue
         k, eq, v = a.partition("=")
         if k not in DEFAULTS:
-            sys.exit("Нет настройки -%s: csq-socks set принимает -mtu -dns -port -streams (или -reset)." % k)
+            sys.exit("Нет настройки -%s: csq-socks set принимает -mtu -dns -port -streams -calls -routes (или -reset)." % k)
         if not eq:
             if i + 1 >= len(args):
                 sys.exit("Для -%s нужно значение." % k)
             i += 1; v = args[i]
         i += 1
-        if v == "default":
+        if v == "default" or k == "routes" and v == "server":
             cur.pop(k, None)
+        elif k == "routes":
+            if v != "off":
+                sys.exit("-routes: server (действуют маршруты сервера) или off (не действуют).")
+            cur[k] = v
         elif k == "dns":
             cur[k] = check_dns(v)
+        elif k == "calls":
+            if v not in ("own", "server", "links"):
+                sys.exit("-calls: own (свой звонок), server (с сервера), links (по ссылкам) или default.")
+            cur[k] = v
         else:
             lo, hi = RANGES[k]
             if not v.isdigit() or not lo <= int(v) <= hi:

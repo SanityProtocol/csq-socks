@@ -98,7 +98,8 @@ func registerBaseObjects(session uintptr) (*baseObjects, error) {
 // dnsServers, when given, are the only DNS servers anything but clientExes may reach, LAN ones included.
 // csq-socks: every bundled client, not only the running one — a client chosen later (another link, the 2.0/2.1
 // switch) still gets out under filters an earlier tun left on.
-func Enable(luid uint64, clientExes []string, dnsServers []netip.Addr) error {
+// lanInTunnel: the links whose local network goes through the tunnel too (blockLANOut); none: the LAN is open.
+func Enable(luid uint64, clientExes []string, dnsServers []netip.Addr, lanInTunnel []uint64) error {
 	session, err := openSession()
 	if err != nil {
 		return err
@@ -125,10 +126,11 @@ func Enable(luid uint64, clientExes []string, dnsServers []netip.Addr) error {
 		for _, f := range []func() error{
 			func() error { return permitLoopback(session, bo, 13) },
 			func() error { return permitTunInterface(session, bo, 12, luid) },
-			func() error { return permitDHCPIPv4(session, bo, 12) },
-			func() error { return permitDHCPIPv6(session, bo, 12) },
-			func() error { return permitNdp(session, bo, 12) },
-			func() error { return permitLAN(session, bo, 12) },
+			func() error { return permitDHCPIPv4(session, bo, 13) },
+			func() error { return permitDHCPIPv6(session, bo, 13) },
+			func() error { return permitNdp(session, bo, 13) },
+			func() error { return blockLANOut(session, bo, 12, lanInTunnel) },
+			func() error { return permitLAN(session, bo, 11) },
 			func() error { return blockAll(session, bo, 0) },
 		} {
 			if err := f(); err != nil {

@@ -12,31 +12,37 @@
 #                            traffic is blocked (kill switch) until csq-socks down.
 #   csq-socks help         — the full guide, in Russian: help.txt beside this script
 #   csq-socks status       — client state, tunnel address, the VK account (its id, never the token), exit IP, log tail
+#   csq-socks log          — one file for whoever helps: system, settings, status and the log of the last two starts, cleaned of
+#                            the link, the VK account, addresses and names (log_)
 #   csq-socks down         — disconnect and remove the netns (sudo)
 #   csq-socks set          — paste another csqtt:// link (2.0/2.1 readable, 2.5/2.6 sealed); ~/.config/csq-socks/conn.json (0600)
 #   csq-socks set -token   — sign in to VK again / with another account: the address the VK sign-in ends on, or the token
 #                            alone, at the prompt or through a pipe — never as an argument, which shell history keeps;
 #                            vk.json beside it (0600).
-#   csq-socks set -mtu N -dns X -port N -streams N
+#   csq-socks set -mtu N -dns X -port N -streams N -calls X -routes X
 #                          — settings, kept in settings.json beside it (a new link keeps them); with a link saved, no paste.
 #                            -dns: default (the server's DNS, through the tunnel), an IP or IP,IP, tls://IP[:PORT][#NAME]
-#                            (DoT; in tun through systemd-resolved), https://URL (DoH, up only). -X default, or -reset for all.
+#                            (DoT; in tun through systemd-resolved), https://URL (DoH, up only). -calls: own | server | links.
+#                            -routes: server (the server's routing rule is followed) | off; acts on a run that goes on.
+#                            -X default, or -reset for all.
 #                            tun closes DNS and IPv6 past the tunnel with nftables (guard).
 # Everything the user reads is in Russian.
 # env (one run, over the settings): PORT (1089), N client streams (10), MTU (1500), DNS (as -dns), WAIT seconds to wait
 #      for the tunnel (240; VK pauses 30–60 s on a flood), DEVID device id (the one in ~/.config/csq-socks/device, random
 #      per install): a 2.0/2.1 server binds the password to it, and its client shows it to VK as the call's device.
-#      2.0/2.1 and 2.5/2.6 do not talk to each other: the link's form picks the client (a sealed one: client-2.6.0, the
-#      csqtt 2.6.0 core, which sends the ICE checks a 2.6 server's «Защита от сканеров» needs and talks to 2.5.x servers too;
+#      2.0/2.1 and 2.5/2.6 do not talk to each other: the link's form picks the client (a sealed one: client-2.6.1, the
+#      csqtt 2.6.1 core, which sends the ICE checks a 2.6 server's «Защита от сканеров» needs and talks to 2.5.x servers too;
 #      a readable one: 2.1, or 2.0 when the server refuses it).
 # The ways a run gets its VK calls (`way`), as the 2.6 app's: a sealed link whose 2.6 server hands out its own (calls=server)
 #      — «С сервера», no sign-in, and when the server gives none, that run goes on as the next; any other sealed link — its
 #      own call under «Авто»: first as a VK Teams guest (no account), the saved VK sign-in only when VK refuses the guest,
 #      and with none saved, up asks for it then; a readable link — the 2.1.9/2.0.0 core's own call on the VK account.
+#      -calls picks another way for a sealed link; what the server's owner fixed (calls, provider, streams, DNS, the LAN in
+#      tun, forced routes) goes over the user's settings: csqs-socks (linux/client.go, app/controls.go) decides, plan_ asks.
 set -u
 D=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); NS=csqs; TUN=csqstun; UDS=csqs-uds; RUN=/run/csq-socks
 U=${SUDO_UID:-$(id -u)}; G=${SUDO_GID:-$(id -g)}; UH=$(getent passwd "$U" | cut -d: -f6)
-CFG=$UH/.config/csq-socks/conn.json; OPT=$UH/.config/csq-socks/settings.json; VK=$UH/.config/csq-socks/vk.json; DEV=$UH/.config/csq-socks/device; LOG=$RUN/client.log; TABLE=51821; CUSER=csqs; LIB=/usr/local/lib/csq-socks
+CD=$UH/.config/csq-socks; CFG=$CD/conn.json; OPT=$CD/settings.json; VK=$CD/vk.json; DEV=$CD/device; DKEY=$CD/device-key; LOG=$RUN/client.log; ST=$RUN/state; TABLE=51821; CUSER=csqs; LIB=/usr/local/lib/csq-socks
 field(){ python3 -I "$D/link.py" get "$1" < "$CFG"; }
 opt(){ cat "$OPT" 2>/dev/null | python3 -I "$D/link.py" opt "$1"; }
 asroot(){ [ "$(id -u)" = 0 ] || exec sudo PORT="${PORT:-}" WAIT="${WAIT:-}" N="${N:-}" DEVID="${DEVID:-}" DNS="${DNS:-}" MTU="${MTU:-}" "$D/csq-socks" "$@"; }
@@ -49,10 +55,29 @@ asuser=(setpriv --reuid="$U" --regid="$G" --init-groups)
 # This install's device id, random, made once (1.0.x passed "csq-socks" for everyone, and a 2.0/2.1 server lets only
 # one password hold an id). Its own file, not settings.json, which -reset clears.
 newdevice(){ save "$DEV" "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"; }
+# The key a 2.6.1 core makes this install's id for a 2.5/2.6 server from (with the password, so two servers never see the same
+# id); made once and kept, never sent. Its own file: `device` above is the id 2.0/2.1 servers already hold.
+newkey(){ save "$DKEY" "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
+# what a 2.6.1 server's owner decides is all in csqs-socks (linux/client.go): say_ WHAT prints the user's text of it
+say_(){ "$D/csqs-socks" say "$CD" "$ST" "$@"; }
+# as the user even under sudo: the files it writes are theirs
+sayu(){ if [ "$(id -u)" = 0 ]; then "${asuser[@]}" "$D/csqs-socks" say "$CD" "$ST" "$@"; else say_ "$@"; fi; }
+# exit_ WHAT NONE [CURL ARG…]: the address a site sees. Not said under a rule that sends only chosen sites through the tunnel; the site
+# is not on the core's list of Russian ones, which would be asked past it.
+exit_(){
+  local what=$1 none=$2; shift 2
+  [ "$(sayu exit)" = no ] || echo "$what: $(curl -s --max-time 15 "$@" https://ipv4.icanhazip.com || echo "$none")"
+}
+# plan_: how the next run connects, the owner's settings over the user's → up's locals way owners dspec lan need
+plan_(){
+  local k v; way=""
+  while IFS='=' read -r k v; do case $k in
+    way) way=$v;; owners) owners=$v;; dns) dspec=$v;; lan) lan=$v;; need) need=$v;; esac; done < <("$D/csqs-socks" plan "$CD")
+  [ -n "$way" ]
+}
 linename(){ [ "$(field line)" = 2.5 ] && echo 2.5/2.6 || echo 2.0/2.1; }   # sealed: a 2.5 or 2.6 server; readable: 2.0 or 2.1
 shown(){ [ "$1" = 2.5 ] && echo 2.5/2.6 || echo "$1"; }
-clientfor(){ case $1 in 2.5) echo client-2.6.0;; 2.0) echo client-2.0.0;; *) echo client-2.1.9;; esac; }
-firstway(){ if [ "$(field line)" != 2.5 ]; then echo account; elif [ "$(field calls)" = server ]; then echo server; else echo own; fi; }
+clientfor(){ case $1 in 2.5) echo client-2.6.1;; 2.0) echo client-2.0.0;; *) echo client-2.1.9;; esac; }
 account(){ local id; id=$(python3 -I "$D/link.py" get user_id < "$VK" 2>/dev/null)
   echo "${id:-без номера (вставлен только токен)}"; }
 VKURL="https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199"
@@ -127,7 +152,7 @@ set_(){
   done
   # all checked before anything is written
   [ ${#os[@]} -eq 0 ] || new=$(cat "$OPT" 2>/dev/null | python3 -I "$D/link.py" opts "${os[@]}") || return 1
-  if [ ${#os[@]} -gt 0 ]; then save "$OPT" "$new"; echo "Настройки: $(opt all)"; fi
+  if [ ${#os[@]} -gt 0 ]; then save "$OPT" "$new"; echo "Настройки: $(opt all)"; [ ! -s "$CFG" ] || say_ set "${os[@]}"; fi
   if [ -n "$tokset" ]; then askvk; return; fi
   [ ${#os[@]} -gt 0 ] && [ -s "$CFG" ] && return 0
   asklink || return 1
@@ -165,39 +190,37 @@ vkhint(){
   return 0
 }
 
-# start the client for $line and $way — up's locals line, way, pw, peer, mode — in a wrapper shell whose pid goes to
-# client.pid. The client quits when its parent exits (getppid watch): the wrapper stays its parent.
-# Its first line on stdin, through a pipe — never in an argument or a file it can show — and then EOF (with no
-# CSQTT_EVENTS the client runs on): «С сервера» — an empty TURN_LOGINS_BOOTSTRAP: (no logins kept: the server gives
-# them); its own call (auto_js) — the VK token, or an empty one under «Авто» with no sign-in saved (the guest needs none).
-# A new generation each start, as the app does: the server then replaces the last run's streams at once, whatever their
-# count. No CSQTT_DEVICE_KEY: csq-socks is the password's one legacy device on a 2.6 server, which no device limit refuses.
+# start the client for $line and $way — up's locals line, way, pw, peer, mode — under a parent whose pid goes to client.pid: the
+# client quits when its parent exits. A new generation each start, as the app does: the server then replaces the last run's
+# streams at once, whatever their count.
+# A 2.5/2.6 link: the parent is csqs-socks (linux/client.go). It gives the core the way's flags, the first line on its stdin, this
+# install's device key and the owner's settings, and reads what the server says.
+# A 2.0/2.1 link: a wrapper shell, and the VK token on stdin, through a pipe — never in an argument or a file it can show —
+# and then EOF.
 startclient(){
-  local client bin runas=("${asuser[@]}") v=()
+  local client bin runas=("${asuser[@]}") cu=$U cg=$G
   client=$(clientfor "$line"); bin=$D/$client
-  case $way in
-    server) v=(--vk-hash-mode server --vk-auth-mode server);;
-    own) v=(--vk-hash-mode auto_js --vk-auth-mode auto_js --vk-identity auto);;
-    *) v=(--vk-hash-mode auto_js --vk-auth-mode auto_js --password "$pw" --device-id "${DEVID:-$(tr -dc 'A-Za-z0-9._-' < "$DEV")}");;
-  esac
   if [ "$mode" = tun ]; then   # the binary outside the 0750 home, run as csqs
     install -D -m 755 "$D/$client" "$LIB/$client"; bin=$LIB/$client; runas=(setpriv --reuid=$CUSER --regid=$CUSER --init-groups)
+    cu=$(id -u $CUSER) cg=$(id -g $CUSER)
+  fi
+  if [ "$line" = 2.5 ]; then   # the 2.6.1 core: csqs-socks is its parent, holds its stdin and reads its events (client.go)
+    HOME="$UH" setsid "$D/csqs-socks" client "$CD" "$ST" "$way" "$bin" "$cu" "$cg" "$U" "$G" \
+      --peer "$peer" --gen "$(date +%s%3N)" --salt "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" --tun-uds $UDS --listen 127.0.0.1:0 \
+      >> "$LOG" 2>&1 < /dev/null &
+    echo $! > "$RUN/client.pid"; echo "$way" > "$RUN/way"; return
   fi
   CSQTT_PASSWORD="$pw" HOME="$UH" setsid bash -c '"$@"; echo "клиент завершился, код $?"' _ "${runas[@]}" "$bin" \
-    --peer "$peer" "${v[@]}" --gen "$(date +%s%3N)" \
+    --peer "$peer" --vk-hash-mode auto_js --vk-auth-mode auto_js --password "$pw" --device-id "${DEVID:-$(tr -dc 'A-Za-z0-9._-' < "$DEV")}" --gen "$(date +%s%3N)" \
     --salt "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" --tun-uds $UDS -n "${N:-$(opt streams)}" --listen 127.0.0.1:0 \
-    >> "$LOG" 2>&1 < <(bootline) &
+    >> "$LOG" 2>&1 < <(python3 -I "$D/link.py" boot < "$VK") &
   echo $! > "$RUN/client.pid"; echo "$way" > "$RUN/way"
-}
-bootline(){
-  if [ "$way" = server ]; then echo "TURN_LOGINS_BOOTSTRAP:"
-  elif [ -s "$VK" ]; then python3 -I "$D/link.py" boot < "$VK"
-  else echo '{"token": ""}' | python3 -I "$D/link.py" boot; fi
 }
 # how this run gets its calls, said once at the start and again at a switch
 sayway(){
   case $way in
     server) echo "Подключение к $peer (csqtt $(shown "$line")) через звонки VK сервера («С сервера»): входить в VK не нужно.";;
+    hashes) echo "Подключение к $peer (csqtt $(shown "$line")) через звонки по ссылкам, которые дал сервер.";;
     own) if [ -s "$VK" ]; then echo "Подключение к $peer (csqtt $(shown "$line")) через свой звонок: гостем VK Teams, без входа, а если VK не пустит гостя — на аккаунте VK $(account)."
          else echo "Подключение к $peer (csqtt $(shown "$line")) через свой звонок: гостем VK Teams, без входа."; fi;;
     *) echo "Подключение к $peer (csqtt $(shown "$line")) через звонок VK на аккаунте $(account).";;
@@ -222,7 +245,15 @@ up(){   # $1 = socks | tun
   [ -s "$CFG" ] || { echo "Нет ссылки на сервер: csq-socks set."; return 1; }
   [ "$(field line)" = 2.5 ] || [ -s "$VK" ] || { echo "Нет входа в VK: csq-socks set -token."; return 1; }
   [ -f "$RUN/client.pid" ] && { echo "Уже подключено ($(cat "$RUN/mode" 2>/dev/null)): сначала csq-socks down."; return 1; }
-  local p dspec mtu; p=${PORT:-$(opt port)} dspec=${DNS:-$(opt dns)} mtu=${MTU:-$(opt mtu)}
+  local p dspec mtu way owners lan need; p=${PORT:-$(opt port)} mtu=${MTU:-$(opt mtu)}
+  plan_ || { echo "Не удалось прочитать настройки ($D/csqs-socks)."; return 1; }
+  # the way lacks what it starts with — a VK sign-in, or the links the server never gave. The owner's way: the user's own choice
+  # acts from here, until the owner sends another set; with none made, it is offered
+  if [ -n "$need" ]; then
+    sayu need
+    if [ "$owners" = true ]; then "${asuser[@]}" "$D/csqs-socks" stuck "$CD" "$need"; sayu way; plan_; fi
+    case $need in sign-in) return 3;; links) return 1;; esac
+  fi
   if [ "$mode" = tun ]; then
     case $dspec in
       https://*) echo "DoH (https://) работает только с csq-socks up. Для tun задайте IP или tls://IP, например: csq-socks set -dns tls://9.9.9.9"; return 1;;
@@ -240,11 +271,18 @@ up(){   # $1 = socks | tun
   fi
   [ "$mode" = tun ] || ! ss -Hltn "sport = :$p" | grep -q . || { echo "Порт $p занят: укажите другой, например csq-socks up $((p == 65535 ? 1095 : p + 1))."; return 1; }
   local line way host pport pw peer tip dns i r conn sw="" from=0 fa="" why dead
-  line=$(field line) way=$(firstway) host=$(field host) pport=$(field port) pw=$(field password)
-  [ -s "$DEV" ] || newdevice
+  line=$(field line) host=$(field host) pport=$(field port) pw=$(field password)
+  [ -s "$DEV" ] || newdevice; [ -s "$DKEY" ] || newkey || return 1
   case $host in *:*) peer="[$host]:$pport";; *) peer="$host:$pport";; esac
   down >/dev/null 2>&1
-  mkdir -p "$RUN"; echo "$p" > "$RUN/port"; echo "$mode" > "$RUN/mode"; : > "$LOG"; chown "$U:$G" "$LOG"; chmod 600 "$LOG"
+  mkdir -p "$RUN"; echo "$p" > "$RUN/port"; echo "$mode" > "$RUN/mode"; 
+  # the log of the start before this one stays (csq-socks log), of a long one its beginning and its end
+  if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+    (umask 077; { head -c 1048576 "$LOG" | sed '$d'; echo "… середина пропущена …"; tail -c 1048576 "$LOG" | sed 1d; } > "$LOG.1"); chown "$U:$G" "$LOG.1"
+  elif [ -s "$LOG" ]; then mv -f "$LOG" "$LOG.1"; fi
+  echo "--- csq-socks $(cat "$D/VERSION" 2>/dev/null), $([ "$mode" = tun ] && echo tun || echo up), $(date '+%d.%m.%Y %H:%M:%S %:z') ---" > "$LOG"; chown "$U:$G" "$LOG"; chmod 600 "$LOG"
+  install -d -m 700 -o "$U" -g "$G" "$ST"
+  [ "$mode$lan" != tunfalse ] || say_ lan
   if [ "$mode" = tun ]; then
     # its own uid, so a rule can keep exactly its traffic out of the tunnel
     id $CUSER >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin $CUSER || return 1
@@ -260,6 +298,8 @@ up(){   # $1 = socks | tun
     tip=$(grep -aoE 'Tunnel IP: [0-9.]+' "$LOG" | head -1 | awk '{print $3}'); [ -n "$tip" ] && break
     # whether the client is still there, read BEFORE its log: a client that is gone has written all it had to say
     dead=""; alive client || dead=1
+    # the server has no place for this computer (csqs-socks has stopped the client): another try, or another way, gets the same
+    if grep -qs '"stop"' "$ST/facts.json"; then echo "Не подключено."; sayu stop; stopclient; down >/dev/null; return 1; fi
     # «С сервера»: the server gave no calls — out of reach from this network, or its own refusal (the core stops with
     # «[ФАТАЛ] [С СЕРВЕРА] …») — so this run goes on as its own call, as the 2.6 app's run does; the next up asks the
     # server again. Not when the server refused the password itself («отказ denied»): no way to it works then, and the
@@ -267,16 +307,17 @@ up(){   # $1 = socks | tun
     why=$(tail -n +$((from + 1)) "$LOG" | grep -aoE '\[ФАТАЛ\] \[С СЕРВЕРА\] .*' | head -1)
     if [ "$way" = server ] && [ -n "$why" ] && ! tail -n +$((from + 1)) "$LOG" | grep -aqF 'отказ denied'; then
       echo "Звонки с сервера: ${why#"[ФАТАЛ] [С СЕРВЕРА] "}. Этот раз — через свой звонок."
-      stopclient now; way=own; fa=""; from=$(wc -l < "$LOG"); startclient; sayway; continue
+      stopclient now; way=own; owners=false; fa=""; from=$(wc -l < "$LOG"); startclient; sayway; continue
     fi
     # the 2.6 core asks for a VK token (VK_TOKEN_NEEDED, a line the app answers with a fresh one) when the guest got no
     # way in (VK refused it, or did not answer from this network) and no sign-in is saved, or when VK refused the saved
     # one (API 5, 1116) — where 2.5.3 stopped with «API 5»; csq-socks has no fresher one: the sign-in is asked for (run),
     # a refused one forgotten first
-    if [ "$way" = own ] && tail -n +$((from + 1)) "$LOG" | grep -aqF VK_TOKEN_NEEDED; then
+    if { [ "$way" = own ] || [ "$way" = hashes ]; } && tail -n +$((from + 1)) "$LOG" | grep -aqF VK_TOKEN_NEEDED; then
       if [ -s "$VK" ]; then echo "VK не принял вход: из аккаунта вышли на всех устройствах, сменили пароль или убрали доступ."; rm -f "$VK"
       else why=$(tail -n +$((from + 1)) "$LOG" | grep -aoE 'Гость не получен: [^.(]*' | head -1 | sed 's/^Гость не получен: //; s/ *$//')
            echo "Без входа (гостем VK Teams) звонок не получился${why:+ ($why)}: нужен вход в VK."; fi
+      if [ "$owners" = true ] && [ ! -s "$VK" ]; then "${asuser[@]}" "$D/csqs-socks" stuck "$CD" sign-in; sayu way; fi
       stopclient now; down >/dev/null; return 3
     fi
     # a readable link is a 2.0 or a 2.1 server, in the same form: on the other version's refusal of this client,
@@ -295,26 +336,29 @@ up(){   # $1 = socks | tun
     [ -z "$fa" ] || [ $((i - fa)) -lt 20 ] || break
     [ -z "$dead" ] || break; sleep 1; done
   if [ -z "$tip" ]; then
-    echo "Туннель не поднялся за $i с. Последние строки лога клиента:"; grep -av "СТАТИСТИКА" "$LOG" | tail -20
+    echo "Туннель не поднялся за $i с. Последние строки лога клиента:"; grep -av "СТАТИСТИКА\|\[STDIN\]" "$LOG" | tail -20
     local rc=1; vkhint || rc=$?; devhint; noreply; down >/dev/null
+    [ $rc = 3 ] || echo "$LOGHINT"
     [ $rc != 3 ] || rm -f "$VK"   # a dead sign-in is forgotten: the next up asks for a new one
     return $rc
   fi
   local rdns=""; dns=$(grep -aoE 'DNS: [0-9.,]+' "$LOG" | head -1 | awk '{print $2}'); dns=${dns:-1.1.1.1}
   case $dspec in default) ;; tls://* | https://*) rdns=$dspec;; *) dns=$dspec;; esac   # DoT/DoH: resolv.conf bootstraps a DoH host
-  if [ "$mode" = tun ]; then tun_up "$tip" "$dspec" "$mtu" "$dns"; return; fi
+  if [ "$mode" = tun ]; then tun_up "$tip" "$dspec" "$mtu" "$dns" "$lan"; return; fi
   mkdir -p /etc/netns/$NS; printf 'nameserver %s\n' ${dns//,/ } > /etc/netns/$NS/resolv.conf
   handtun "$tip" || return 1
   ip link set $TUN mtu "$mtu" && ip link set $TUN netns $NS && nsx ip addr add "$tip/32" dev $TUN && nsx ip link set $TUN up && nsx ip route add default dev $TUN \
     || { echo "Не удалось перенести TUN в сеть $NS."; down >/dev/null; return 1; }
+  rm -f "$RUN/socks.log"
   # the listening socket is made here, in the host namespace; the server that inherits it runs in the netns, unprivileged
   setsid python3 -I -c 'import os, socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(128)
 os.set_inheritable(s.fileno(), True); os.environ["CSQS_FD"] = str(s.fileno()); os.execvp("ip", ["ip", "netns", "exec"] + sys.argv[2:])' \
     "$p" $NS env CSQS_DNS="$rdns" "${asuser[@]}" "$D/csqs-socks" > "$RUN/socks.log" 2>&1 < /dev/null & echo $! > "$RUN/socks.pid"
-  for i in $(seq 1 20); do grep -q serving "$RUN/socks.log" && break; sleep 0.25; done
+  for i in $(seq 1 20); do grep -qs serving "$RUN/socks.log" && break; sleep 0.25; done
   grep -q serving "$RUN/socks.log" || { echo "Прокси SOCKS не запустился:"; cat "$RUN/socks.log"; down >/dev/null; return 1; }
   echo "Подключено: туннель $tip, DNS ${rdns:-$dns}. Прокси SOCKS5 — 127.0.0.1:$p (указывайте socks5h, чтобы и имена шли через туннель)."
+  sayu up
 }
 
 # the TUN, made and handed to the client (tunfd.py: at most 15 s to reach the client, 5 s for its answer). up: then it
@@ -324,10 +368,11 @@ os.set_inheritable(s.fileno(), True); os.environ["CSQS_FD"] = str(s.fileno()); o
 # drop the TUN's DNS settings (the guard still keeps names off the other links).
 handtun(){
   local i pid hold=(); [ "$mode" = tun ] && hold=(--hold)
+  rm -f "$RUN/tunfd.log"   # the last run's words would be read as this one's
   setsid python3 -I "$D/tunfd.py" "${hold[@]}" $UDS $TUN "$1/32" > "$RUN/tunfd.log" 2>&1 < /dev/null & pid=$!
   [ "$mode" = tun ] && echo $pid > "$RUN/tunfd.pid"
   for i in $(seq 1 50); do
-    grep -q 'sent fd' "$RUN/tunfd.log" && break; [ -d /proc/$pid ] || break; sleep 0.5; done
+    grep -qs 'sent fd' "$RUN/tunfd.log" && break; [ -d /proc/$pid ] || break; sleep 0.5; done
   grep -q 'sent fd' "$RUN/tunfd.log" && ip link show $TUN >/dev/null 2>&1 \
     || { echo "TUN не поднялся:"; cat "$RUN/tunfd.log"; down >/dev/null; return 1; }
 }
@@ -346,7 +391,14 @@ handtun(){
 #   Forwarded traffic (containers, VMs) the same. The client's own lookups (user csqs: it asks its own resolvers first,
 #   over its own socket) go out directly, as its VK traffic.
 guard(){
-  local u redirect="" refuse=""; u=$(id -u $CUSER) || return 1
+  local u redirect="" refuse="" lan6="ip6 daddr { fe80::/10, fc00::/7, ff00::/8 } accept"; u=$(id -u $CUSER) || return 1
+  # $3 false (lan_in_tunnel): of the local network's IPv6 only what lan_in_tunnel leaves of its IPv4 — the answers to a program
+  # there, and what keeps the network itself up
+  [ "$3" != false ] || lan6="ip6 daddr ff00::/8 accept
+    ip6 daddr { fe80::/10, fc00::/7 } meta l4proto 58 accept
+    ip6 daddr { fe80::/10, fc00::/7 } udp dport 547 accept
+    ip6 daddr { fe80::/10, fc00::/7 } ct direction reply accept
+    ip6 daddr { fe80::/10, fc00::/7 } tcp flags & (syn | ack) != syn accept"
   if [ -n "$1" ]; then redirect="meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 dnat ip to $1"
   else refuse="tcp dport { 53, 853 } reject with tcp reset
     udp dport { 53, 853 } reject"; fi   # DoT: nothing is re-routed, so here the device is the real one
@@ -382,7 +434,7 @@ table inet csq_socks {
     meta nfproto ipv4 accept
     tcp dport { 53, 853 } reject with tcp reset
     udp dport { 53, 853 } reject
-    ip6 daddr { fe80::/10, fc00::/7, ff00::/8 } accept
+    $lan6
     meta l4proto tcp reject with tcp reset
     reject with icmpx admin-prohibited
   }
@@ -401,7 +453,46 @@ table inet csq_socks {
 NFT
 }
 
-tun_up(){   # $4: the server's DNS
+# lan_in_tunnel: the owner's «локальная сеть: через туннель». The routes stay as they are (rule 8985), so the gateway, DHCP, broadcast
+# and every answer to a computer of the local network go on as without tun — an open SSH session and a new one too; what this
+# computer itself opens to the network, over any of its links, is marked and taken to the tunnel's table (rule 8983), the
+# source made the tunnel's by guard's nat_post. A TCP connection is this computer's own when it sent the SYN, so one that was
+# open before tun stays where it is. Containers and virtual machines here, and the way to them, are left alone.
+LANBIT=0x2000000
+lan_in_tunnel(){
+  local u d devs=""; u=$(id -u $CUSER) || return 1
+  for d in $({ ip -4 route show table main default | grep -oE 'dev [^ ]+' | cut -d' ' -f2
+               for d in /sys/class/net/*/device; do [ -e "$d" ] && basename "$(dirname "$d")"; done; } | sort -u) 'en*' 'eth*' 'wl*'; do
+    [ "$d" = $TUN ] || devs="$devs
+    oifname \"$d\" jump own"; done
+  nft -f - <<NFT || return 1
+table ip csq_socks_lan {
+  chain out {
+    type route hook output priority -150; policy accept;
+    meta skuid $u return$devs
+    ct mark and $LANBIT == $LANBIT meta mark set meta mark or $LANBIT
+  }
+  chain own {
+    ct state != new return
+    ip daddr { 224.0.0.0/4, 255.255.255.255 } return
+    fib daddr type broadcast return
+    udp sport 68 udp dport 67 return
+    meta l4proto tcp tcp flags & (syn | ack) != syn return
+    ct mark set ct mark or $LANBIT
+  }
+  chain in {
+    type filter hook prerouting priority -150; policy accept;
+    iifname { "lo", "$TUN" } return
+    ct mark and $LANBIT == $LANBIT ct mark set ct mark and 0xfdffffff
+  }
+}
+NFT
+  # the answers come out of the TUN from an address the routes give to the LAN: a strict reverse-path check would drop them
+  sysctl -qw net.ipv4.conf.$TUN.rp_filter=2
+  ip rule add fwmark $LANBIT/$LANBIT lookup $TABLE pref 8983
+}
+
+tun_up(){   # $4: the server's DNS; $5: false — the owner sends the local network through the tunnel too
   local tip=$1 dspec=$2 mtu=$3 shown target
   handtun "$tip" || return 1
   ip link set $TUN mtu "$mtu"
@@ -415,7 +506,8 @@ tun_up(){   # $4: the server's DNS
   # server's; with DoT it has no target and is refused
   if [ "$dspec" = default ]; then shown="DNS сервера ${4//,/, }"; else shown="DNS $dspec"; fi
   case $dspec in default) target=${4%%,*};; tls://*) target="";; *) target=${dspec%%,*};; esac
-  guard "$target" "$tip" || { echo "Не удалось закрыть DNS и IPv6 мимо туннеля (nftables)."; down >/dev/null; return 1; }
+  [ "$5" != false ] || lan_in_tunnel || { echo "Не удалось направить локальную сеть в туннель (nftables)."; down >/dev/null; return 1; }
+  guard "$target" "$tip" "$5" || { echo "Не удалось закрыть DNS и IPv6 мимо туннеля (nftables)."; down >/dev/null; return 1; }
   # systemd-resolved, when there: the TUN's own servers, and "~." so it asks them — its queries by other links are
   # redirected to the tunnel's DNS (with DoT: dropped)
   if resolved; then
@@ -425,7 +517,7 @@ tun_up(){   # $4: the server's DNS
     resolvectl default-route $TUN yes 2>/dev/null   # no such verb before systemd 240, where "~." alone does it
   fi
   echo "Подключено, весь трафик идёт через туннель, включая DNS: $TUN $tip, $shown. IPv6 закрыт: туннель передаёт только IPv4."
-  echo "Внешний IP: $(curl -s --max-time 15 https://ifconfig.me || echo 'пока нет ответа')"
+  sayu up; exit_ "Внешний IP" "пока нет ответа"
 }
 
 status(){
@@ -437,11 +529,12 @@ status(){
   if [ "$(cat "$RUN/mode" 2>/dev/null)" = tun ]; then
     if ip link show $TUN >/dev/null 2>&1; then echo "Режим: весь трафик через туннель ($TUN)"
     else echo "Режим: весь трафик через туннель, но $TUN нет — трафик заблокирован, выполните csq-socks down"; fi
-    echo "Внешний IP: $(curl -s --max-time 15 https://ifconfig.me || echo 'нет ответа')"
+    exit_ "Внешний IP" "нет ответа"
   fi
   alive socks && echo "Прокси: 127.0.0.1:$p" || echo "Прокси: не запущен"
   if alive client; then case $(cat "$RUN/way" 2>/dev/null) in
     server) echo "Звонки VK: с сервера";;
+    hashes) echo "Звонки: по ссылкам сервера";;
     own) case $(grep -aoE '\[VK TEAMS\] Вход: гость|\[VK\] Вход: аккаунт VK' "$LOG" 2>/dev/null | tail -1) in
            *гость) echo "Звонок: свой, гостем VK Teams (без входа)";;
            *VK) echo "Звонок: свой, на аккаунте VK $(account)";;
@@ -451,20 +544,35 @@ status(){
   elif [ -s "$CFG" ] && [ "$(field line)" = 2.5 ]; then echo "VK: входа нет — с этой ссылкой он нужен, только если VK не пустит гостя"
   else echo "VK: входа нет — csq-socks up попросит войти"; fi
   echo "Настройки: $(opt all)"
-  alive socks && echo "Внешний IP через прокси: $(curl -s --max-time 15 --socks5-hostname 127.0.0.1:"$p" https://ifconfig.me || echo 'нет ответа')"
-  [ -r "$LOG" ] && { echo "Последние строки лога клиента:"; grep -av "СТАТИСТИКА" "$LOG" | tail -5; alive client || { vkhint; devhint; }; }
+  if alive client; then sayu status live; else sayu stop; sayu status; fi
+  alive socks && exit_ "Внешний IP через прокси" "нет ответа" --socks5-hostname 127.0.0.1:"$p"
+  if [ -r "$LOG" ]; then
+    [ -n "${CSQ_SOCKS_LOG:-}" ] || { echo "Последние строки лога клиента:"; grep -av "СТАТИСТИКА\|\[STDIN\]" "$LOG" | tail -5; }
+    alive client || { vkhint; devhint; }
+  fi
 }
+
+# log_: one file for whoever helps: what status says and the client's log, with the user's and the server's own taken out
+# (csqs-socks, app/report.go); as the user even under sudo, so the file is theirs
+log_(){
+  local as=(); [ "$(id -u)" != 0 ] || as=("${asuser[@]}" env HOME="$UH")
+  echo "Собираю файл, это до 20 секунд…"
+  export CSQ_SOCKS_LOG=1
+  status 2>&1 | "${as[@]}" "$D/csqs-socks" log "$(cat "$D/VERSION" 2>/dev/null)" "$CD" "$ST" "$LOG"
+}
+LOGHINT="Если нужна помощь: csq-socks log соберёт файл, который можно отправить: ссылки, входа в VK и адресов в нём нет."
+
 
 down(){
   stopclient
   # tunfd: tun's holder (handtun); also up's helper in csq-socks 1.1.2 and before, which stayed running
   local f; for f in socks tunfd client; do [ -f "$RUN/$f.pid" ] || continue
     [ $f = client ] && pkill -P "$(cat "$RUN/$f.pid")" 2>/dev/null; kill "$(cat "$RUN/$f.pid")" 2>/dev/null; rm -f "$RUN/$f.pid"; done
-  local pr; for pr in 8980 8985 8990; do while ip rule del pref $pr 2>/dev/null; do :; done; done
+  local pr; for pr in 8980 8983 8985 8990; do while ip rule del pref $pr 2>/dev/null; do :; done; done
   ip route flush table $TABLE 2>/dev/null
-  nft delete table inet csq_socks 2>/dev/null
+  nft delete table inet csq_socks 2>/dev/null; nft delete table ip csq_socks_lan 2>/dev/null
   resolvectl revert $TUN 2>/dev/null
-  ip netns del $NS 2>/dev/null; rm -rf /etc/netns/$NS; ip link del $TUN 2>/dev/null; rm -f "$RUN/mode" "$RUN/way"; echo "Отключено."
+  ip netns del $NS 2>/dev/null; rm -rf /etc/netns/$NS; ip link del $TUN 2>/dev/null; rm -f "$RUN/mode" "$RUN/way"; rm -rf "$ST"; echo "Отключено."
 }
 
 # up or tun, then once more after a sign-in when VK refused the saved one or a run on a 2.5/2.6 link needs its first
@@ -486,7 +594,8 @@ case "${1:-}" in
   tun) ask || exit 1; asroot tun; run tun;;
   down) asroot down; down;;
   status) status;;
-  *) echo "Команды: csq-socks up [ПОРТ] | tun | status | down | set | set -token | set -mtu N -dns X -port N -streams N | set -reset"
+  log) log_;;
+  *) echo "Команды: csq-socks up [ПОРТ] | tun | status | log | down | set | set -token | set -mtu N -dns X -port N -streams N -calls X -routes X | set -reset"
      echo "Справка: csq-socks help"
      exit 2;;
 esac

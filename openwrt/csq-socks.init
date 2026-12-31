@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+# csq-socks: started at power-on after csq-socks up or tun, until csq-socks down. Before the network (S20 csq-socks, S20 network):
+# with -fallback block the home is shut before its provider is there
+
+USE_PROCD=1
+START=20
+STOP=90
+
+start_service() {
+	[ -s /etc/csq-socks/mode ] || return 0
+	/usr/bin/csq-socks shut
+	procd_open_instance
+	procd_set_param command /usr/libexec/csq-socks/csq-socks
+	procd_set_param limits nofile="16384 16384"
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param term_timeout 9
+	procd_close_instance
+}
+
+# the owner changed the network or the firewall: the home's interfaces are looked up again
+service_triggers() {
+	procd_add_reload_trigger network firewall dhcp
+}
+
+reload_service() {
+	procd_send_signal csq-socks '*' HUP
+}

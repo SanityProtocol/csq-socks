@@ -255,3 +255,44 @@ func dotAddr(v string) (addr, name string, ok bool) {
 	}
 	return netip.AddrPortFrom(ip, uint16(n)).String(), name, true
 }
+
+// nameservers: a resolv.conf's, IPv4 alone
+func nameservers(file string) (v4 []string) {
+	for _, l := range strings.Split(file, "\n") {
+		if f := strings.Fields(l); len(f) > 1 && f[0] == "nameserver" {
+			if a, err := netip.ParseAddr(f[1]); err == nil && a.Is4() {
+				v4 = append(v4, f[1])
+			}
+		}
+	}
+	return v4
+}
+
+// scopedDNS: from what macOS' scutil --dns prints, the DNS servers of one interface. They stand under «for scoped queries», a
+// resolver of its own for each; the system's own list above it is csq-socks' while tun runs.
+func scopedDNS(out, iface string) (of []string) {
+	_, scoped, _ := strings.Cut(out, "(for scoped queries)")
+	for _, r := range strings.Split(scoped, "resolver #") {
+		var list []string
+		mine := false
+		for _, l := range strings.Split(r, "\n") {
+			name, value, _ := strings.Cut(l, " : ")
+			switch name = strings.TrimSpace(name); {
+			case strings.HasPrefix(name, "nameserver["):
+				list = append(list, strings.TrimSpace(value))
+			case name == "if_index":
+				mine = strings.HasSuffix(strings.TrimSpace(value), "("+iface+")")
+			}
+		}
+		if mine {
+			of = append(of, list...)
+		}
+	}
+	return of
+}
+
+// linkDNS: from what resolvectl dns IFACE prints, "Link 2 (eth0): 192.168.1.1 fe80::1"
+func linkDNS(out string) []string {
+	_, list, _ := strings.Cut(out, "): ")
+	return strings.Fields(list)
+}

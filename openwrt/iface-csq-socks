@@ -1,0 +1,2 @@
+# an interface came or went: csq-socks looks the home's interfaces up again
+case $ACTION in ifup | ifupdate | ifdown) [ "$INTERFACE" = csqtt0 ] || /etc/init.d/csq-socks reload ;; esac
