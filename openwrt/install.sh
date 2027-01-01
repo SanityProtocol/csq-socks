@@ -7,6 +7,7 @@ VERSION=@VERSION@
 SUM_amd64=@SUM_amd64@
 SUM_arm64=@SUM_arm64@
 SUM_armv7=@SUM_armv7@
+SUM_armv7sf=@SUM_armv7sf@
 BASE=${CSQ_BASE:-https://github.com/SanityProtocol/csq-socks/releases/download/v$VERSION}
 LIB=/usr/libexec/csq-socks
 umask 022
@@ -23,8 +24,10 @@ case $DISTRIB_ARCH in
 x86_64) A=amd64 ;;
 aarch64_*) A=arm64 ;;
 arm_cortex-a*_neon* | arm_cortex-a*_vfp*) A=armv7 ;;
+# a Cortex-A7 without any FPU (Xiaomi BE5000)
+arm_cortex-a7) A=armv7sf ;;
 mips*) die "Процессор этого роутера ($DISTRIB_ARCH) не подходит: клиента csqtt для MIPS нет. Нужен роутер с ARM или x86." ;;
-*) die "Процессор этого роутера ($DISTRIB_ARCH) не подходит: csq-socks работает на arm64, на ARMv7 с VFP и на x86-64." ;;
+*) die "Процессор этого роутера ($DISTRIB_ARCH) не подходит: csq-socks работает на arm64, на ARMv7 с VFP, на Cortex-A7 и на x86-64." ;;
 esac
 command -v fw4 >/dev/null && command -v nft >/dev/null || die "Нужен OpenWrt 22.03 или новее (firewall4), а здесь $DISTRIB_RELEASE."
 command -v uci >/dev/null && command -v procd >/dev/null && command -v ubus >/dev/null || die "Не хватает частей OpenWrt: uci, procd или ubus."

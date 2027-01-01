@@ -76,8 +76,8 @@ Remove: `sudo /opt/csq-socks/install.sh uninstall`.
 
 ## OpenWrt router
 
-It needs OpenWrt 22.03 or newer, an ARM (arm64 or ARMv7 with VFP) or x86-64 processor, 20 MB of
-free space, 128 MB of memory and a csqtt 2.5 or 2.6 server. MIPS routers are not supported.
+It needs OpenWrt 22.03 or newer, an ARM (arm64, ARMv7 with VFP, or Cortex-A7) or x86-64 processor,
+20 MB of free space, 128 MB of memory and a csqtt 2.5 or 2.6 server. MIPS routers are not supported.
 
 Install and update, on the router over SSH:
 

@@ -4,7 +4,7 @@
 # -macos-arm64 and -macos-x86_64, and wintun.dll next to this script, matching CLIENTS.sha256 — and app/csq-socks.exe, app's
 # programs for macOS and linux/csqs-socks, built here (Go in docker; its linker signs the Apple silicon program ad hoc).
 # For routers openwrt/pack.sh adds dist/csq-socks-openwrt.sh, the installer, and the archives it downloads, with
-# client-2.6.1-openwrt-amd64, -arm64 and -armv7.
+# client-2.6.1-openwrt-amd64, -arm64, -armv7 and -armv7sf.
 set -eu
 cd "$(dirname "$0")"
 sha256sum -c --quiet CLIENTS.sha256 || { echo "the client binaries are missing or do not match CLIENTS.sha256"; exit 1; }
